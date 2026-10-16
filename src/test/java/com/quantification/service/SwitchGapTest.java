@@ -109,8 +109,8 @@ class SwitchGapTest {
     }
 
     @Test
-    @DisplayName("持仓跌破建仓门槛 → 不进目标名单（会被无条件平掉，不受滞回保护）")
-    void holdingBelowEntryThresholdIsDropped() {
+    @DisplayName("持仓跌破建仓门槛但仍在篮子 → 继续持有（建仓门槛只卡新币、不当退场线）")
+    void holdingBelowEntryThresholdIsKept() {
         Map<String, BigDecimal> target = service().decideTarget(
                 List.of(candidate("AUSDT", "0.20"), candidate("BUSDT", "0.15"),
                         candidate("DUSDT", "0.10"), candidate("CUSDT", "0.03")),
@@ -118,7 +118,9 @@ class SwitchGapTest {
                 Set.of("AUSDT", "BUSDT", "CUSDT"),
                 openedLongAgo("AUSDT", "BUSDT", "CUSDT"));
 
-        assertEquals(Set.of("AUSDT", "BUSDT", "DUSDT"), target.keySet());
+        // CUSDT(3%) 跌破 5% 门槛，但它仍是持仓且在篮子里 → 保留；
+        // 新币 DUSDT(10%) 想换掉它，但 10%-3%=7% 不足 10% 换仓门槛 → 不换。
+        assertEquals(Set.of("AUSDT", "BUSDT", "CUSDT"), target.keySet());
     }
 
     @Test
@@ -135,13 +137,13 @@ class SwitchGapTest {
     }
 
     @Test
-    @DisplayName("全部候选都跌破门槛 → 空仓")
-    void nothingQualifiesGoesFlat() {
+    @DisplayName("新币净年化低于建仓门槛 → 不开新仓，但已持仓仍保留")
+    void belowEntryNewcomerNotAddedButHeldKept() {
         Map<String, BigDecimal> target = service().decideTarget(
                 List.of(candidate("AUSDT", "0.04"), candidate("BUSDT", "0.01")),
                 Map.of(), Set.of("AUSDT", "BUSDT"), Set.of("AUSDT"), openedLongAgo("AUSDT"));
 
-        assertEquals(Set.of(), target.keySet());
+        assertEquals(Set.of("AUSDT"), target.keySet());
     }
 
     @Test

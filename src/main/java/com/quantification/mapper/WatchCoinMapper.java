@@ -19,7 +19,7 @@ public interface WatchCoinMapper {
      */
     @Select("""
             SELECT id, base_coin, spot_symbol, futures_symbol, futures_category, discount_rate,
-                   real_supported, demo_supported, enabled, note
+                   real_supported, demo_supported, enabled, below_threshold_days, note
             FROM watch_coin
             WHERE enabled = 1
             ORDER BY id
@@ -29,7 +29,8 @@ public interface WatchCoinMapper {
     /**
      * 新增或重新启用一个监控币种（按 base_coin 唯一）。
      *
-     * <p>已存在时把它重新置为启用，但不覆盖原有备注（备注是人工维护的）。
+     * <p>已存在时同步更新支持标记、启用状态与"连续低于退出线的天数"，
+     * 但不覆盖原有备注（备注是人工维护的）。
      *
      * @param row 要写入的币种
      * @return 影响行数（新增为 1，更新为 2）
@@ -37,10 +38,10 @@ public interface WatchCoinMapper {
     @Insert("""
             INSERT INTO watch_coin
                 (base_coin, spot_symbol, futures_symbol, futures_category, discount_rate,
-                 real_supported, demo_supported, enabled, note)
+                 real_supported, demo_supported, enabled, below_threshold_days, note)
             VALUES
                 (#{baseCoin}, #{spotSymbol}, #{futuresSymbol}, #{futuresCategory}, #{discountRate},
-                 #{realSupported}, #{demoSupported}, 1, #{note}) AS new
+                 #{realSupported}, #{demoSupported}, #{enabled}, #{belowThresholdDays}, #{note}) AS new
             ON DUPLICATE KEY UPDATE
                 spot_symbol = new.spot_symbol,
                 futures_symbol = new.futures_symbol,
@@ -48,7 +49,8 @@ public interface WatchCoinMapper {
                 discount_rate = new.discount_rate,
                 real_supported = new.real_supported,
                 demo_supported = new.demo_supported,
-                enabled = 1
+                enabled = new.enabled,
+                below_threshold_days = new.below_threshold_days
             """)
     int upsert(WatchCoin row);
 

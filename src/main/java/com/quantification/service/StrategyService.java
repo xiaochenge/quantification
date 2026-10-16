@@ -71,7 +71,10 @@ public class StrategyService {
      *                   不在这里过滤的话，决策日志会列出根本下不了单的币（实测踩过）
      * @param currentSymbols 当前已持有的交易对（恢复轮数过滤只卡"新进"，不卡已持仓，避免反复开平）
      * @param openedAt    各交易对的建仓时间；缺项（如实盘拿不到）表示"不限制最短持有期"
-     * @return 目标仓位：交易对 → 目标权重（占总资金），空 Map 表示应空仓
+     * @return 目标仓位：交易对 → 目标权重（占总资金），空 Map 表示应空仓。
+     *         <p>注意：<b>已持仓且仍在篮子里的币，即使净年化跌破建仓门槛也会保留</b>——
+     *         建仓门槛只用来判断"值不值得开新仓"，不反过来当退场线；
+     *         退场交给"掉出篮子"（流动性）和"负资金费监控"（邮件让人决定）。
      */
     public Map<String, BigDecimal> decideTarget(List<FundingAnalysisService.Candidate> candidates,
                                                Map<String, BigDecimal> turnover,
@@ -80,38 +83,42 @@ public class StrategyService {
                                                Map<String, LocalDateTime> openedAt) {
         Set<String> held = currentSymbols == null ? Set.of() : currentSymbols;
 
-        // 第一遍：把"这一轮真正能买、且净年化达标"的候选按净年化降序挑出来。
-        List<FundingAnalysisService.Candidate> eligible = new ArrayList<>();
+        // 第一遍：只按"可交易"过滤，净年化门槛留到新币那一遍再卡。
+        // 持仓币即使净年化跌破 5% 也不在这里踢——退场交给"掉出篮子"和"负资金费监控"。
+        List<FundingAnalysisService.Candidate> tradableCandidates = new ArrayList<>();
         int skippedNotTradable = 0;
         for (FundingAnalysisService.Candidate candidate : candidates) {
             if (tradable != null && !tradable.contains(candidate.symbol())) {
                 skippedNotTradable++;
                 continue;   // 该币在当前模式下不可交易，直接跳过
             }
-            if (candidate.netAnnualized().compareTo(entryNet) < 0) {
-                break;      // 候选按净年化降序，后面只会更低，直接停
-            }
-            eligible.add(candidate);
+            tradableCandidates.add(candidate);
         }
 
         // 第二遍：锁定目标名单。顺序体现三条纪律——
-        //   ① 还拿得住的持仓先保住（掉出篮子 / 跌破门槛的不在此列，会被无条件平掉）；
-        //   ② 有空位就补最好的新币——这是"加仓"，不是"换仓"，不需要滞回；
+        //   ① 还拿得住的持仓先保住（仍在篮子里即可，不重套 5% 门槛），最多 maxHoldings 个；
+        //   ② 有空位就补"净年化 ≥ 建仓门槛"的新币——这是"加仓"，不需要滞回；
         //   ③ 仓位满了以后，新币必须比"手上最差的那个"高出一整个 switch-gap 才值得换，
         //      否则按兵不动（换一次要付双边手续费 + 买卖价差，频繁小换是纯亏损）。
         List<FundingAnalysisService.Candidate> selected = new ArrayList<>();
-        for (FundingAnalysisService.Candidate candidate : eligible) {
+        for (FundingAnalysisService.Candidate candidate : tradableCandidates) {
             if (held.contains(candidate.symbol()) && selected.size() < maxHoldings) {
                 selected.add(candidate);
             }
         }
         int keptCount = selected.size();
+        int skippedBelowEntry = 0;
         int skippedByRecovery = 0;
         int blockedByGap = 0;
         int blockedByHolding = 0;
         LocalDateTime now = LocalDateTime.now(ZONE);
-        for (FundingAnalysisService.Candidate candidate : eligible) {
+        for (FundingAnalysisService.Candidate candidate : tradableCandidates) {
             if (held.contains(candidate.symbol())) {
+                continue;   // 已在上一轮按"持仓"处理过
+            }
+            // 新币才套建仓门槛：净年化不够不开新仓
+            if (candidate.netAnnualized().compareTo(entryNet) < 0) {
+                skippedBelowEntry++;
                 continue;
             }
             // 恢复轮数过滤：只卡新进，不卡已持仓（避免反复开平）
@@ -149,15 +156,16 @@ public class StrategyService {
         }
 
         if (selected.isEmpty()) {
-            log.info("目标仓位：空仓（{} 个不可交易被排除，{} 个未过恢复轮数过滤，其余未达建仓门槛 净年化 {}）",
-                    skippedNotTradable, skippedByRecovery, percent(entryNet));
+            log.info("目标仓位：空仓（{} 个不可交易被排除，{} 个未过建仓门槛、{} 个未过恢复轮数过滤）",
+                    skippedNotTradable, skippedBelowEntry, skippedByRecovery);
             return Map.of();
         }
         log.info("目标仓位：从 {} 个可交易候选中选出 {} 个（保留持仓 {} 个、新增 {} 个；"
-                        + "{} 个不可交易、{} 个未过恢复轮数过滤、{} 次换仓被滞回拦下、{} 次被最短持有期拦下）",
+                        + "{} 个不可交易、{} 个未过建仓门槛、{} 个未过恢复轮数过滤、"
+                        + "{} 次换仓被滞回拦下、{} 次被最短持有期拦下）",
                 tradable == null ? candidates.size() : tradable.size(), selected.size(),
                 keptCount, selected.size() - keptCount,
-                skippedNotTradable, skippedByRecovery, blockedByGap, blockedByHolding);
+                skippedNotTradable, skippedBelowEntry, skippedByRecovery, blockedByGap, blockedByHolding);
 
         Map<String, BigDecimal> target = new LinkedHashMap<>();
         BigDecimal turnoverSum = BigDecimal.ZERO;

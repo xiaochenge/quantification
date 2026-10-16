@@ -27,8 +27,9 @@ import org.springframework.transaction.annotation.Transactional;
  *   <li>24 小时成交额 ≥ 配置的下限（{@code watch-coin.min-turnover}，默认 500 万 USDT）。</li>
  * </ol>
  *
- * <p>同步是"重建式"的：先把全部币种置为停用，再把符合条件的重新启用。
- * 这样成交额掉出门槛的币会自动退出篮子，不会残留下来继续被采集。
+ * <p>同步是"重建式"的：先把全部币种置为停用，再按"买入 / 退出门槛 + 滞回"重新启用。
+ * 买入用 {@code min-turnover}；已启用币种只有<b>连续 {@code exit-grace-days} 天低于
+ * {@code exit-turnover}</b> 才会真正退出篮子——避免成交额日频抖动把持仓反复踢出。
  *
  * <p>过滤规则另有两条：只保留 USDT 计价；排除 RWA 与 Reality 股票代币
  * （代币化股票，资金费逻辑不适用）。
@@ -59,16 +60,26 @@ public class WatchCoinService {
     /** 目标币种池的 24 小时成交额下限（USDT）。 */
     private final BigDecimal minTurnover;
 
+    /** 退出门槛：已启用币种连续多少天低于这个成交额才真正踢出（低于买入门槛）。 */
+    private final BigDecimal exitTurnover;
+
+    /** 连续低于退出门槛多少天才踢出（退出滞回）。 */
+    private final int exitGraceDays;
+
     /** 目标币种池的保证金折扣率下限（低于此值强平风险过高）。 */
     private final BigDecimal minDiscountRate;
 
     public WatchCoinService(BitgetPublicClient bitget,
                             WatchCoinMapper watchCoinMapper,
                             @Value("${watch-coin.min-turnover:5000000}") BigDecimal minTurnover,
+                            @Value("${watch-coin.exit-turnover:10000000}") BigDecimal exitTurnover,
+                            @Value("${watch-coin.exit-grace-days:3}") int exitGraceDays,
                             @Value("${watch-coin.min-discount-rate:0.8}") BigDecimal minDiscountRate) {
         this.bitget = bitget;
         this.watchCoinMapper = watchCoinMapper;
         this.minTurnover = minTurnover;
+        this.exitTurnover = exitTurnover;
+        this.exitGraceDays = exitGraceDays;
         this.minDiscountRate = minDiscountRate;
     }
 
@@ -94,20 +105,24 @@ public class WatchCoinService {
         Map<String, BigDecimal> turnover = turnoverBySymbol(BitgetPublicClient.USDT_FUTURES);
         Map<String, BigDecimal> discountRates = discountRateByCoin();
 
-        // 先全部停用，再把达标的重新启用：不达标的老币会被自动淘汰
+        // 记住当前已启用的币（含"连续低于退出线的天数"），供退出滞回判断。
+        Map<String, WatchCoin> enabledBefore = new HashMap<>();
+        for (WatchCoin coin : watchCoinMapper.findEnabled()) {
+            enabledBefore.put(coin.getBaseCoin(), coin);
+        }
+
+        // 先全部停用，下面按"买入/退出门槛 + 滞回"重新决定谁继续启用。
         watchCoinMapper.disableAll();
 
         int enabled = 0;
         int skippedByTurnover = 0;
         int skippedByDiscount = 0;
+        int kickedByExit = 0;
         for (String symbol : futuresSymbols) {
             if (!spotSymbols.contains(symbol)) {
                 continue;
             }
-            if (turnover.getOrDefault(symbol, BigDecimal.ZERO).compareTo(minTurnover) < 0) {
-                skippedByTurnover++;
-                continue;
-            }
+            BigDecimal turnover24h = turnover.getOrDefault(symbol, BigDecimal.ZERO);
             String baseCoin = symbol.substring(0, symbol.length() - QUOTE_SUFFIX.length());
             if (baseCoin.isEmpty()) {
                 continue;
@@ -124,17 +139,54 @@ public class WatchCoinService {
                         symbol, MAX_DEMO_QUOTE_DEVIATION);
                 demoTradable = false;
             }
-            watchCoinMapper.upsert(toWatchCoin(baseCoin, symbol, discountRate, demoTradable));
-            enabled++;
+
+            WatchCoin before = enabledBefore.get(baseCoin);
+            int prevDays = before == null || before.getBelowThresholdDays() == null
+                    ? 0 : before.getBelowThresholdDays();
+
+            // 买入/退出用两个门槛，避免"成交额日频抖动"把持仓反复踢出：
+            //   ① 达到买入门槛 → 启用，清零计数器；
+            //   ② 已启用且没跌破退出门槛 → 继续启用，清零计数器；
+            //   ③ 已启用但跌破退出门槛 → 进入宽限期，连续 exit-grace-days 天才真正踢出；
+            //   ④ 从未启用且没达到买入门槛 → 保持停用。
+            boolean keepEnabled;
+            int nextDays = 0;
+            if (turnover24h.compareTo(minTurnover) >= 0) {
+                keepEnabled = true;
+            } else if (before != null && turnover24h.compareTo(exitTurnover) >= 0) {
+                keepEnabled = true;
+            } else if (before != null) {
+                int days = prevDays + 1;
+                if (days >= exitGraceDays) {
+                    keepEnabled = false;
+                    kickedByExit++;
+                    log.info("{} 连续 {} 天成交额低于退出门槛 {}（当前 {}），移出篮子",
+                            symbol, days, exitTurnover.toPlainString(), turnover24h.toPlainString());
+                } else {
+                    keepEnabled = true;
+                    nextDays = days;
+                }
+            } else {
+                keepEnabled = false;
+                skippedByTurnover++;
+            }
+
+            watchCoinMapper.upsert(toWatchCoin(baseCoin, symbol, discountRate, demoTradable,
+                    keepEnabled ? 1 : 0, nextDays));
+            if (keepEnabled) {
+                enabled++;
+            }
         }
 
         SyncResult result = new SyncResult(spotSymbols.size(), futuresSymbols.size(),
-                enabled, skippedByTurnover, skippedByDiscount, minTurnover, minDiscountRate);
+                enabled, skippedByTurnover, skippedByDiscount, kickedByExit,
+                minTurnover, exitTurnover, exitGraceDays, minDiscountRate);
         log.info("监控篮子同步完成：{}", result);
         return result;
     }
 
-    private WatchCoin toWatchCoin(String baseCoin, String symbol, BigDecimal discountRate, boolean demoTradable) {
+    private WatchCoin toWatchCoin(String baseCoin, String symbol, BigDecimal discountRate, boolean demoTradable,
+                                  int enabled, int belowThresholdDays) {
         WatchCoin row = new WatchCoin();
         row.setBaseCoin(baseCoin);
         row.setSpotSymbol(symbol);
@@ -143,6 +195,8 @@ public class WatchCoinService {
         row.setDiscountRate(discountRate);
         row.setRealSupported(1);
         row.setDemoSupported(demoTradable ? 1 : 0);
+        row.setEnabled(enabled);
+        row.setBelowThresholdDays(belowThresholdDays);
         row.setNote("自动同步");
         return row;
     }
@@ -249,11 +303,15 @@ public class WatchCoinService {
      * @param enabled           本次纳入篮子的币种数（启用状态）
      * @param skippedByTurnover 因 24h 成交额不达标被排除的币种数
      * @param skippedByDiscount 因保证金折扣率不达标被排除的币种数
+     * @param kickedByExit      因连续多日低于退出门槛被移出篮子的币种数
      * @param minTurnover       本次使用的成交额门槛
+     * @param exitTurnover      本次使用的退出门槛
+     * @param exitGraceDays     连续低于退出门槛多少天才踢出
      * @param minDiscountRate   本次使用的折扣率门槛
      */
     public record SyncResult(int spotSymbols, int futuresSymbols, int enabled,
-                             int skippedByTurnover, int skippedByDiscount,
-                             BigDecimal minTurnover, BigDecimal minDiscountRate) {
+                             int skippedByTurnover, int skippedByDiscount, int kickedByExit,
+                             BigDecimal minTurnover, BigDecimal exitTurnover, int exitGraceDays,
+                             BigDecimal minDiscountRate) {
     }
 }

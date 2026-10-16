@@ -226,7 +226,7 @@ com.quantification
 | `spring.config.import` | `~/.quantification/application-local.yml` | **密钥从这里加载**（仓库外） |
 | `spring.web.resources.cache` | `no-store: true` | 后台静态页不缓存 |
 | `bitget` | `paptrading: false`、`connect-timeout-ms: 5000`、`read-timeout-ms: 10000` | `paptrading` 当前用不到（mock 模式不走私有客户端）；**HTTP 超时是 2026-10-07 加的**，防"对端连接半开 → 本地读永久挂起 → 占死锁 / 请求线程"这类故障 |
-| `watch-coin` | `min-turnover: 20000000`、`min-discount-rate: 0.8` | 目标币种池门槛。**成交额 2026-10-07 从 500 万提到 2000 万**（实测薄盘币买卖价差极宽，PUMP 建仓时腿间价差吃到 0.28%）；提到 2000 万后篮子从 33 个降到 14 个 |
+| `watch-coin` | `min-turnover: 20000000`、`exit-turnover: 10000000`、`exit-grace-days: 3`、`min-discount-rate: 0.8` | 目标币种池门槛。**成交额 2026-10-07 从 500 万提到 2000 万**（实测薄盘币买卖价差极宽，PUMP 建仓时腿间价差吃到 0.28%）；**2026-10-16 加退出滞回**：买入 2000 万、退出 1000 万、连续 3 天低于退出线才踢出，防成交额日频抖动把持仓反复强平 |
 | `strategy` | `enabled`、`allow-real-trading`、`entry-net: 0.05`、`max-holdings: 3`、`max-single-weight: 0.40`、`target-invest-ratio: 0.95`、`lookback-days: 10`、`recovery-filter: true`、`switch-gap: 0.10`、`min-holding-days: 7` | 策略参数。**`switch-gap` 2026-10-07 从 4 个点提到 10 个点、并新增 `min-holding-days: 7`**（理由见第 11 节） |
 | `execution` | `price-buffer`、`leg-tolerance`、`slippage-limit-major/small`、`major-turnover`、`min-order-notional`、`depth-limit` | 执行参数 |
 | `simulation` | `enabled: true`、`initial-usdt: 30000`、`maintenance-margin-rate: 0.02`、`depth-limit`、`ticker-cache-ms`、`rolling-days: 30`、资金费结算/快照间隔 | **自建 mock 开关与参数** |
@@ -236,6 +236,7 @@ com.quantification
 | `alert.mail` | `enabled: true`、`host: smtp.qq.com`、`port: 465`、`username/to: 421791582@qq.com`、`cooldown-seconds: 300` | 邮件告警（**密码在仓库外**） |
 | `alert.transient-failures-before-warning` | `6` | 连续多少次瞬时网络失败后发提醒（不熔断） |
 | `alert.watchdog` | `enabled: true`、`check-interval-ms: 300000`、`stale-ms: 9000000`、`remind-ms: 3600000` | **看门狗（2026-10-07 新增）**：专盯"程序还活着但什么都不干"的沉默型故障——策略循环每跑完一轮打一次心跳，超过 2.5 小时没心跳就发邮件（一直没恢复每小时再提醒，恢复后补一封恢复通知）。用独立守护线程，不占 Spring 定时任务线程池 |
+| `alert.negative-funding` | `enabled: true`、`lookback-hours: 72`、`min-settlements: 3`、`max-data-age-hours: 12`、`check-interval-ms: 86400000` | **负资金费监控（2026-10-16 新增）**：持仓币最近 3 天每次结算费率都非正、且至少一次为负 → 发邮件让人决定，**不自动平仓** |
 
 ## 9. 管理后台（模块 10）
 
@@ -273,11 +274,12 @@ com.quantification
 4. **恢复轮数过滤**：要求"当前连续为正轮数 > 该币历史从负恢复到正的平均轮数"——**只卡新进**，不卡已持仓；
 5. **建仓门槛**：净年化 ≥ `strategy.entry-net`（当前 **0.05**），不达标宁可空仓；
 6. **目标名单**（2026-10-07 起的换仓纪律，见 `StrategyService.decideTarget`）：
-   ① 还拿得住的持仓先保住（只保留净年化最高的 `max-holdings` 个）；
-   ② 有空位就补最好的新币（加仓，不需门槛）；
+   ① 还拿得住的持仓先保住（**只要还在篮子里就保留，不再把 `entry-net` 当退场线**，只保留 `max-holdings` 个）；
+   ② 有空位就补"净年化 ≥ `entry-net`"的新币（加仓，不需滞回）；
    ③ 满仓后新币必须比"最差且已满 `min-holding-days` 的持仓"高出 `switch-gap` 才换。
    然后 **按 24h 成交额加权**，单币 ≤40%，总投入 ≤95%。
-   掉出篮子 / 净年化跌破 `entry-net` 的持仓**不受滞回与最短持有期保护**，照常强制平仓。
+   只有"掉出篮子"（流动性不达标）会强制平仓；**净年化跌破 `entry-net` 甚至转负的持仓继续持有**，
+   由"负资金费监控"（`alert.negative-funding`，2026-10-16 加）发邮件让人决定，不自动平。
 
 > 注意：**当前策略不使用"当前实时费率"选币**，用的是 10 天窗口；单日冲高不作为依据。
 > `switch-gap` 滞回与最短持有期已实现（见第 11 节）；**还没有实现"只调权重不换腿"的再平衡**。

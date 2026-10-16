@@ -37,6 +37,9 @@ public class WatchCoin {
     /** 是否启用：1 启用 / 0 停用。停用后采集和策略都会跳过。 */
     private Integer enabled;
 
+    /** 连续多少天 24h 成交额低于退出门槛（用于退出滞回，防日频抖动误踢）。 */
+    private Integer belowThresholdDays;
+
     /** 备注。 */
     private String note;
 
@@ -66,6 +69,9 @@ public class WatchCoin {
 
     public Integer getEnabled() { return enabled; }
     public void setEnabled(Integer enabled) { this.enabled = enabled; }
+
+    public Integer getBelowThresholdDays() { return belowThresholdDays; }
+    public void setBelowThresholdDays(Integer belowThresholdDays) { this.belowThresholdDays = belowThresholdDays; }
 
     public String getNote() { return note; }
     public void setNote(String note) { this.note = note; }
