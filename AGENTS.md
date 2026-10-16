@@ -100,6 +100,16 @@ Bitget 单交易所的资金费率套现策略：同时监控多个币种，对"
 
 模式是 `MOCK` 或 `DEMO` 时不需要第二道闸（本来就不动真实资金）。
 
+### 3.5 模式切换铁律：mock 与实盘永远是同一套下单逻辑
+
+- 下单/决策代码（`OrderExecutionService`、`TradingLoopService`）**只依赖 `ExchangeGateway` 接口**，
+  不 import 具体实现；`simulation.enabled=true/false` 决定装配 mock 还是真实网关。
+- **任何下单逻辑的改动，都必须落在接口这一层，并让 mock 与实盘两个实现语义一致**；
+  mock 里可以加"近似模型"当测试替身，但绝不能让 `OrderExecutionService` 出现 mock 专属分支。
+- ⚠️ **当前缺口**：实盘路径（`RealExchangeGateway`/`BitgetPrivateClient`）还**不写 `trade_order`/`trade_fill`、
+  不接"反查订单→更新本地状态机"**（第 2/11/14 节已记录）。补上它是"一键切到真实下单接口"的前置条件，
+  否则切过去后对账、盈亏核算、后台成交页全会断。maker 改造（`docs/maker-order-execution.md` 第 0.1 节）把它列为一并验收项。
+
 ## 4. 怎么运行 / 运维
 
 ### 4.1 打包与启动

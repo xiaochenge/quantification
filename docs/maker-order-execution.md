@@ -10,6 +10,46 @@
 在**不牺牲两条腿确定性与幂等**的前提下，尽量用 maker 单成交，把手续费 + 价差这一块
 （当前约占摩擦的一半以上）省下来。做不成 maker 就自动退回现在的 taker 路径。
 
+## 0.1 最重要的一条前提：mock 与实盘必须永远是**同一套下单逻辑**（一键切换）
+
+> 这是本项目最不能含糊的红线。我们**当前所有交易都走自建 mock**（`simulation.enabled=true`），
+> 但目标是：等 mock 里全部调试通过后，**只改配置、不改一行下单代码**，就能切到真正的交易所下单接口。
+> 绝不允许出现"mock 里调试了几个月，最后发现真正下单逻辑没接、或和 mock 已经分叉"的情况。
+
+**为什么现在架构已经支持"一键切换"：**
+
+- 下单代码（`OrderExecutionService`、`TradingLoopService`）**只依赖 `ExchangeGateway` 接口**，
+  从不直接 import `MockExchangeGateway` 或 `RealExchangeGateway`；
+- `ExchangeGateway` 有两个实现，靠配置装配：
+  - `simulation.enabled=true` → `MockExchangeGateway`（行情读真实接口、下单本地模拟）；
+  - `simulation.enabled=false` → `RealExchangeGateway`（原样转发给 `BitgetPrivateClient`，实盘/官方模拟盘）。
+- 所以"切换"本质是改 `application.yml` 里的 `simulation.enabled`（再加实盘密钥、开安全闸），
+  **代码路径不变**。
+
+**但当前还有两个缺口，是这次 maker 改造必须一并补上的，否则"一键切换"是假的：**
+
+1. **实盘路径不落订单**：`trade_order` / `trade_fill` 目前只有 `MockExchangeGateway` 在写，
+   `RealExchangeGateway.placeOrder` 只是转发、不写库。一切过去后，对账、盈亏核算、后台成交页、
+   资金费入账的"反查订单 → 更新本地状态机"全会断掉（AGENTS.md 第 2/11/14 节已记录这个缺口）。
+2. **实盘路径没有"成交反查状态机"**：mock 是"立即成交"，实盘会有 `live → filled/cancelled/rejected`。
+   现在实盘没接"下单后用 `orderInfo` 反查、再把结果写回本地"这一步。
+
+**因此，maker 改造必须满足以下几条，才算"不丢真正下单逻辑"：**
+
+- [ ] maker 的"尝试 → 轮询 → 超时撤单 → 回退 taker"整台**状态机写在 `OrderExecutionService`**，
+      只通过 `ExchangeGateway` 的 `placeOrder` / `cancelOrder` / `orderInfo` / `unfilledOrders` 四个方法完成，
+      **不出现任何 mock 专属字段或分支**；
+- [ ] `timeInForce=post_only` 的契约**同时**加到 `MockExchangeGateway`（模拟拒单/挂单）和
+      `RealExchangeGateway` + `BitgetPrivateClient`（真实透传给 `/api/v3/trade/place-order`），
+      两边语义一致：会穿越对手价就拒单，不穿越就挂单；
+- [ ] mock 里的"成交概率模型"**只当作实盘"挂单可能成交/可能不成交"的测试替身**，
+      实盘那一侧必须用 `orderInfo` 轮询真实成交状态，不能把 mock 的概率写死进下单逻辑；
+- [ ] **实盘订单落库 + 反查状态机一并补上**（这一步不在本份 maker 文档的 4 个阶段里，但属于
+      "一键切换"的前置项，应作为独立任务排期；参考 `MockExchangeGateway.applyFill` 里的
+      `recordOrder` + `tradeFillMapper` 的落库方式，把同样的落库接到实盘成交反查之后）；
+- [ ] 最终验收："一键切换"的定义是——只改 `simulation.enabled` 与密钥/安全闸，
+      `OrderExecutionService` 与 `TradingLoopService` **零改动**即可走实盘，且订单/成交/对账都正常。
+
 ## 1. 为什么值得做（背景数据）
 
 2026-10-16 全周期实测（`/api/admin/pnl` 与成交明细）：
@@ -164,6 +204,9 @@ funding-yield:
 - [ ] 超时后能撤单并回退 taker，两条腿最终数量对齐；
 - [ ] `/api/admin/pnl` 的手续费项相对改造前**下降**，且 `spotRealized + perpRealized` 未恶化；
 - [ ] `docs/order-handling.md` 已同步。
+- [ ] **"一键切换"复核**：`simulation.enabled` 从 true 改 false（+ 实盘密钥/安全闸）后，
+      下单代码零改动，且实盘路径能落 `trade_order`/`trade_fill`、能反查订单更新本地状态机
+      （这一项属于实盘落库任务，见第 0.1 节，但必须和 maker 一起纳入"能上实盘"的总验收）。
 
 ## 9. 明确"不要做"的红线
 
