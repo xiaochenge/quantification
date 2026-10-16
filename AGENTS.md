@@ -367,7 +367,7 @@ com.quantification
 
 涉及代码：
 
-- `service/StrategyService.java` —— 目标仓位（**目前只做门槛 + 取前 N，没有滞回**）；
+- `service/StrategyService.java` —— 目标仓位（**换仓滞回 / 最短持有期已实现，见第 10/11 节**）；
 - `service/OrderExecutionService.java` —— 建仓 / 平仓的 FOK 两腿、补单、回退；
 - `service/TradingLoopService.java` —— 评估 → 平不在目标里的 → 建新仓；
 - `exchange/MockExchangeGateway.java` + `exchange/MatchEngine.java` —— mock 撮合与拒单规则
@@ -391,6 +391,13 @@ com.quantification
 ### 3. 补齐缺口
 
 实盘订单落库、`risk` 的轮询与标记价偏离（见第 11 节）；以及"只调权重不换腿"的再平衡。
+
+### 4. maker（post-only）下单改造（已立项，见交接文档）
+
+把 taker FOK 改成"maker 优先 + 超时回退 taker"，降低手续费 + 价差摩擦。
+**完整方案、实施步骤、验收标准都在 [docs/maker-order-execution.md](docs/maker-order-execution.md)，
+新会话照着做即可**。要点：先给 mock 补"挂单 → 成交/撤单"能力，再改 `OrderExecutionService`；
+铁律是幂等与两腿纪律不能破；mock 只能验证控制流、验证不了真实成交率。
 
 ## 16. 写代码前必读
 
