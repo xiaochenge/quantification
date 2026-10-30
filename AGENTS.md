@@ -237,7 +237,7 @@ com.quantification
 | `spring.web.resources.cache` | `no-store: true` | 后台静态页不缓存 |
 | `bitget` | `paptrading: false`、`connect-timeout-ms: 5000`、`read-timeout-ms: 10000` | `paptrading` 当前用不到（mock 模式不走私有客户端）；**HTTP 超时是 2026-10-07 加的**，防"对端连接半开 → 本地读永久挂起 → 占死锁 / 请求线程"这类故障 |
 | `watch-coin` | `min-turnover: 20000000`、`exit-turnover: 10000000`、`exit-grace-days: 3`、`min-discount-rate: 0.8` | 目标币种池门槛。**成交额 2026-10-07 从 500 万提到 2000 万**（实测薄盘币买卖价差极宽，PUMP 建仓时腿间价差吃到 0.28%）；**2026-10-16 加退出滞回**：买入 2000 万、退出 1000 万、连续 3 天低于退出线才踢出，防成交额日频抖动把持仓反复强平 |
-| `strategy` | `enabled`、`allow-real-trading`、`entry-net: 0.05`、`max-holdings: 3`、`max-single-weight: 0.40`、`target-invest-ratio: 0.95`、`lookback-days: 10`、`recovery-filter: true`、`switch-gap: 0.10`、`min-holding-days: 7` | 策略参数。**`switch-gap` 2026-10-07 从 4 个点提到 10 个点、并新增 `min-holding-days: 7`**（理由见第 11 节） |
+| `strategy` | `enabled`、`allow-real-trading`、`entry-net: 0.05`、`max-holdings: 5`、`max-single-weight: 0.40`、`target-invest-ratio: 0.95`、`lookback-days: 10`、`recovery-filter: true`、`switch-gap: 0.10`、`min-holding-days: 7` | 策略参数。**`switch-gap` 2026-10-07 从 4 个点提到 10 个点、并新增 `min-holding-days: 7`**；**`max-holdings` 2026-10-29 从 3 提到 5**（摊薄单币 40% 上限的浪费、降低集中度、提高资金利用率） |
 | `execution` | `price-buffer`、`leg-tolerance`、`slippage-limit-major/small`、`major-turnover`、`min-order-notional`、`depth-limit` | 执行参数 |
 | `simulation` | `enabled: true`、`initial-usdt: 30000`、`maintenance-margin-rate: 0.02`、`depth-limit`、`ticker-cache-ms`、`rolling-days: 30`、资金费结算/快照间隔 | **自建 mock 开关与参数** |
 | `host-monitor` | `sample-interval-ms: 60000`、`disk-path: /` | 主机监控采样 |
