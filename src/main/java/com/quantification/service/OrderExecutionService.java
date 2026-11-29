@@ -20,7 +20,7 @@ import org.springframework.stereotype.Service;
 /**
  * 交易执行（模块 5）：把一个"目标名义金额"变成两条腿的实际成交。
  *
- * <p>严格遵守 `docs/order-handling.md` 的纪律：
+ * <p>严格遵守 `docs/strategy.md` 第 10 节（订单纪律）：
  * <ol>
  *   <li><b>幂等</b>：clientOid 用可复现规则 `q{币}-{腿}-{时间戳}`，下单前后都能靠它查状态；</li>
  *   <li><b>精度</b>：数量一律<b>向下取整</b>到交易所允许的精度，绝不四舍五入（实测踩过坑）；</li>

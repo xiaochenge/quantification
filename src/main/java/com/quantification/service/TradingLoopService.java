@@ -10,6 +10,7 @@ import com.quantification.exchange.ExchangeGateway;
 import com.quantification.exchange.TradeMode;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -39,6 +40,10 @@ import org.springframework.web.client.ResourceAccessException;
  * 因此不需要第二道开关；只有 {@code REAL} 模式才要求 {@code allow-real-trading=true}。
  *
  * <p><b>日志约定</b>：每次评估都输出"看到什么 → 决定什么 → 为什么"，即使决定是"什么都不做"。
+ *
+ * <p><b>单边敞口体检</b>（{@link #healthCheck}）：每轮先比对"上一轮 vs 本轮"的两腿状态，
+ * 一旦发现某个币从"两腿配对"退化成"只剩一条腿"（强平 / ADL / 手工操作的典型症状），
+ * 立即平掉残留腿并熔断。见 `docs/strategy.md` 第 7 节。
  */
 @Service
 public class TradingLoopService {
@@ -71,6 +76,14 @@ public class TradingLoopService {
 
     /** 启动后是否已做过一次对账。 */
     private volatile boolean reconciled = false;
+
+    /**
+     * 上一轮看到的"两条腿是否有量"（键为永续交易对），用于发现强平 / ADL 造成的单腿残留。
+     *
+     * <p>只在内存里维护、不落库：进程重启后为空，此时首轮只记录不动手——
+     * 宁可漏掉一次历史遗留，也不要把你手工持有的币当成策略仓位卖掉。
+     */
+    private volatile Map<String, Legs> previousLegs = Map.of();
 
     public TradingLoopService(ExchangeGateway exchange,
                               BitgetPublicClient publicClient,
@@ -218,11 +231,18 @@ public class TradingLoopService {
                 "  候选 {} 周期 {}h 毛年化 {} 净年化 {}",
                 c.symbol(), c.intervalHours(), pct(c.grossAnnualized()), pct(c.netAnnualized())));
 
-        // ---------- 4. 决策 ----------
-        Map<String, BigDecimal> turnover = turnoverBySymbol();
-        // 只取当前模式（模拟盘/实盘）真正能交易的币，避免对不支持的币下单
-        // 只有官方模拟盘需要按"模拟盘支持清单"过滤；实盘与自建 mock 都用真实市场
+        // ---------- 4. 单边敞口体检 ----------
+        // 只取当前模式（模拟盘/实盘）真正能交易的币，避免对不支持的币下单；
+        // 只有官方模拟盘需要按"模拟盘支持清单"过滤，实盘与自建 mock 都用真实市场。
         Map<String, WatchCoin> coins = strategyService.enabledCoins(exchange.mode() == TradeMode.DEMO);
+        // 体检必须放在决策与下单之前：强平 / ADL 打掉一条腿后，剩下的那条腿就是纯方向敞口，
+        // 而 currentWeights() 只认"两腿都有"的持仓，看不见它——不修就永远不会被平掉。
+        if (healthCheck(legsOf(spotHoldings, perpHoldings), coins, spotHoldings, perpHoldings)) {
+            return;   // 已平掉残留腿并熔断，本轮不再做任何交易
+        }
+
+        // ---------- 5. 决策 ----------
+        Map<String, BigDecimal> turnover = turnoverBySymbol();
         // 先算当前持仓：恢复轮数过滤只卡"新进"，已持仓的币不重复过滤（避免反复开平）
         Map<String, BigDecimal> current = currentWeights(equity, spotHoldings, perpHoldings);
         // 开仓时间用于"最短持有期"：拿不到（如实盘）时该项自动不生效
@@ -236,7 +256,7 @@ public class TradingLoopService {
             return;
         }
 
-        // ---------- 5. 执行 ----------
+        // ---------- 6. 执行 ----------
         boolean canTrade = enabled && (exchange.mode().isSimulated() || allowRealTrading);
         if (!canTrade) {
             log.warn("结论：本应调仓，但下单被安全闸拦住（enabled={}，模式={}，允许实盘={}）",
@@ -311,6 +331,193 @@ public class TradingLoopService {
         if (perpHoldings.isEmpty() && spotHoldings.isEmpty()) {
             log.info("启动对账：当前空仓，从零开始");
         }
+    }
+
+    /**
+     * 单边敞口体检：上一轮两腿配对、这一轮只剩一条腿 → 立刻平掉残留腿并熔断。
+     *
+     * <p><b>为什么需要它</b>：{@link #currentWeights} 是"从合约持仓出发、且要求现货也在"来识别
+     * 策略持仓的，所以"只剩现货"（空头腿被 ADL / 强平打掉）或"只剩合约"的仓位它**看不见**，
+     * 也就永远不会被平掉——留下的是一条纯方向敞口，与"不亏钱"的铁律直接冲突。
+     * 风控设计里明确要求：检测到强平 / ADL 后立即市价卖掉现货腿并熔断（尾部事件止损离场，
+     * 不是"拿着现货等反弹"）。
+     *
+     * <p><b>为什么用"状态变化"而不是"全量扫描"</b>：全量扫描会把账户里所有非 USDT 的币
+     * 都当成策略持仓，一旦手工持有别的币就会被误卖。只有"上一轮是配对、这一轮变单腿"
+     * 才是真正的事故信号。
+     *
+     * <p><b>首轮为什么不动手</b>：重启后内存里没有上一轮快照，此时出现的单腿可能是历史遗留、
+     * 也可能是手工持仓。只记录 + 告警，交给人判断，比自动卖错更安全。
+     *
+     * @param current       本轮的两腿状态（键为永续交易对）
+     * @param coins         当前篮子（交易对 → 币种），用于判断是否策略内标的
+     * @param spotHoldings  本轮现货币种余额（键为基础币）
+     * @param perpHoldings  本轮合约持仓（键为交易对）
+     * @return true = 已触发熔断，调用方必须立即结束本轮（不再调仓）
+     */
+    boolean healthCheck(Map<String, Legs> current, Map<String, WatchCoin> coins,
+                        Map<String, BigDecimal> spotHoldings, Map<String, BigDecimal> perpHoldings) {
+        Map<String, Legs> previous = previousLegs;
+        // 先落快照：即使下面平腿失败，下一轮也不会对同一笔事故重复动手（避免连环平仓）
+        previousLegs = current;
+
+        if (previous.isEmpty()) {
+            reportFirstRoundSingles(current, coins);
+            return false;   // 首轮没有可比对象，只记录不动手
+        }
+
+        Map<String, BrokenLeg> broken = brokenLegs(previous, current);
+        if (broken.isEmpty()) {
+            return false;
+        }
+
+        StringBuilder detail = new StringBuilder();
+        for (Map.Entry<String, BrokenLeg> entry : broken.entrySet()) {
+            String symbol = entry.getKey();
+            boolean spotOnly = entry.getValue() == BrokenLeg.SPOT_ONLY;
+            // 不在篮子里的币（已掉出）用最小 WatchCoin 兜底，保证仍能走平仓逻辑
+            WatchCoin coin = coins.get(symbol);
+            if (coin == null) {
+                coin = orphanCoin(symbol);
+            }
+            BigDecimal spot = spotHoldings.getOrDefault(coin.getBaseCoin(), BigDecimal.ZERO);
+            BigDecimal perp = perpHoldings.getOrDefault(symbol, BigDecimal.ZERO);
+            log.error("⚠️ 单边敞口：{} 上一轮两腿配对，本轮只剩{}腿（疑似强平 / ADL / 手工操作），立即平掉残留腿",
+                    symbol, spotOnly ? "现货" : "合约");
+            var result = spotOnly
+                    ? executionService.closePosition(coin, spot, BigDecimal.ZERO)
+                    : executionService.closePosition(coin, BigDecimal.ZERO, perp);
+            String note = spotOnly
+                    ? "只剩现货 " + spot.toPlainString()
+                    : "只剩合约 " + perp.toPlainString();
+            eventLog.log("system", result.success() ? "WARN" : "ERROR", "reconcile",
+                    (spotOnly ? "单边敞口-只剩现货 " : "单边敞口-只剩合约 ") + symbol,
+                    note + "：" + (result.success() ? "已市价平掉残留腿" : "平腿失败，仍有敞口！" + result.message()));
+            if (!result.success()) {
+                log.error("⚠️ 单边敞口平腿失败 {}：{}", symbol, result.message());
+            }
+            detail.append(symbol).append('(').append(spotOnly ? "只剩现货" : "只剩合约").append(')').append(' ');
+        }
+        // 尾部事件一律止损离场 + 熔断，交给人确认后再恢复
+        riskService.halt("检测到单边敞口（疑似强平/ADL），已平掉残留腿：" + detail.toString().trim());
+        return true;
+    }
+
+    /**
+     * 首轮的单腿持仓只记录、不自动平仓。
+     *
+     * <p>只报"在篮子里"的币：篮子里的币正常应该是"两腿配对或完全没有"，
+     * 只剩一条腿说明有历史遗留，值得人看一眼。非篮子的单腿多是手工持仓或零碎余额，不打扰。
+     *
+     * @param current 本轮两腿状态
+     * @param coins   当前篮子
+     */
+    private void reportFirstRoundSingles(Map<String, Legs> current, Map<String, WatchCoin> coins) {
+        List<String> suspicious = new ArrayList<>();
+        for (Map.Entry<String, Legs> entry : current.entrySet()) {
+            if (entry.getValue().single() && coins.containsKey(entry.getKey())) {
+                suspicious.add(entry.getKey());
+            }
+        }
+        if (suspicious.isEmpty()) {
+            return;
+        }
+        log.warn("启动体检：篮子里有 {} 个币只有一条腿（{}），首轮不自动平仓，请人工确认是否历史遗留",
+                suspicious.size(), String.join(", ", suspicious));
+        eventLog.log("system", "WARN", "reconcile", "启动体检发现单腿持仓",
+                String.join(", ", suspicious) + "（首轮不自动平仓，需人工确认）");
+    }
+
+    /**
+     * 把"现货余额 + 合约持仓"整理成"每个交易对的两条腿是否有量"。
+     *
+     * <p>现货余额以基础币为键（如 {@code BTC}），合约持仓以交易对为键（如 {@code BTCUSDT}），
+     * 这里统一到交易对；现货多出来的币（DOT、BGB 等）按 {@code 基础币 + USDT} 补一条只有现货腿的记录。
+     *
+     * @param spotHoldings 现货币种余额（键为基础币）
+     * @param perpHoldings 合约持仓（键为交易对）
+     * @return 交易对 → 两腿状态
+     */
+    static Map<String, Legs> legsOf(Map<String, BigDecimal> spotHoldings,
+                                    Map<String, BigDecimal> perpHoldings) {
+        Map<String, Legs> legs = new LinkedHashMap<>();
+        for (Map.Entry<String, BigDecimal> entry : perpHoldings.entrySet()) {
+            String symbol = entry.getKey();
+            boolean spot = positive(spotHoldings.get(baseCoinOf(symbol)));
+            legs.put(symbol, new Legs(spot, positive(entry.getValue())));
+        }
+        for (Map.Entry<String, BigDecimal> entry : spotHoldings.entrySet()) {
+            if (!positive(entry.getValue())) {
+                continue;
+            }
+            String symbol = entry.getKey() + "USDT";
+            if (!legs.containsKey(symbol)) {
+                legs.put(symbol, new Legs(true, false));
+            }
+        }
+        return legs;
+    }
+
+    /**
+     * 找出"上一轮配对、这一轮退化成单腿"的交易对（纯计算，便于单测）。
+     *
+     * @param previous 上一轮两腿状态
+     * @param current  本轮两腿状态
+     * @return 交易对 → 残留的是哪条腿；无异常时为空 Map
+     */
+    static Map<String, BrokenLeg> brokenLegs(Map<String, Legs> previous, Map<String, Legs> current) {
+        Map<String, BrokenLeg> broken = new LinkedHashMap<>();
+        for (Map.Entry<String, Legs> entry : previous.entrySet()) {
+            if (!entry.getValue().paired()) {
+                continue;   // 上一轮本来就不配对，不归这里管
+            }
+            Legs now = current.getOrDefault(entry.getKey(), Legs.NONE);
+            if (now.paired()) {
+                continue;   // 仍然配对，正常
+            }
+            if (now.spot()) {
+                broken.put(entry.getKey(), BrokenLeg.SPOT_ONLY);
+            } else if (now.perp()) {
+                broken.put(entry.getKey(), BrokenLeg.PERP_ONLY);
+            }
+            // 两条腿都没了 = 已完全平仓，不是事故
+        }
+        return broken;
+    }
+
+    /** @return 该值是否有量（null 视为 0） */
+    private static boolean positive(BigDecimal value) {
+        return value != null && value.signum() > 0;
+    }
+
+    /**
+     * 两条腿是否有量。
+     *
+     * @param spot 现货腿是否有量
+     * @param perp 合约腿是否有量
+     */
+    record Legs(boolean spot, boolean perp) {
+
+        /** 两腿都没有。 */
+        static final Legs NONE = new Legs(false, false);
+
+        /** @return 是否两腿配对（delta 中性的正常状态） */
+        boolean paired() {
+            return spot && perp;
+        }
+
+        /** @return 是否只剩一条腿 */
+        boolean single() {
+            return spot != perp;
+        }
+    }
+
+    /** 单边敞口的类型：残留的是哪条腿。 */
+    enum BrokenLeg {
+        /** 只剩现货腿（合约腿消失，多见于 ADL / 强平）。 */
+        SPOT_ONLY,
+        /** 只剩合约腿（现货腿消失）。 */
+        PERP_ONLY
     }
 
     /** @return 每个交易对的 24h 成交额 */

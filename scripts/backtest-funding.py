@@ -11,7 +11,7 @@
     settlements.tsv 逐笔结算费率（可选）: symbol, datetime(YYYY-MM-DD HH:MM:SS), rate
                     有这个文件才能启用"恢复轮数"过滤
 
-规则（详见 docs/phase-2-strategy-design.md 模块 3）:
+规则（详见 docs/strategy.md 第 1~3 节）:
     * 决策口径: 最近 WINDOW_DAYS 天的综合费率（正负累加）折算成年化，再减去年化换仓成本
     * 建仓门槛: 净年化 >= ENTRY_NET
     * 恢复轮数过滤（可选，RECOVERY_FILTER=1 开启）: 当前"连续为正"的结算轮数，

@@ -1,0 +1,153 @@
+# 运行、部署与排错
+
+> **这份文档回答"怎么跑起来、怎么盯、坏了怎么查"。**
+> 项目背景见 [`project.md`](project.md)；策略口径见 [`strategy.md`](strategy.md)。
+>
+> 最后核对：2026-11-29
+
+---
+
+## 1. 打包与启动
+
+```bash
+./mvnw clean test                  # 提交前必须通过（当前 37 个单测）
+./mvnw -DskipTests package         # 产出 target/quantification-1.0-SNAPSHOT.jar
+```
+
+**正式启动（launchd 托管，开机自启 + 崩溃自愈）**：
+
+```bash
+cp deploy/com.quantification.app.plist ~/Library/LaunchAgents/     # 路径按机器改
+launchctl load   ~/Library/LaunchAgents/com.quantification.app.plist
+launchctl unload ~/Library/LaunchAgents/com.quantification.app.plist    # 停止
+launchctl list | grep quantification                                     # 看状态
+tail -f logs/app.out.log logs/app.err.log                                # 看日志
+```
+
+**临时前台跑**：`./mvnw spring-boot:run`
+
+**改代码后让改动生效**：重新 `package` → `launchctl unload` + `load`。
+（重启后 mock 状态从数据库恢复，**不丢数据、不重置收益**。）
+
+## 2. 管理后台
+
+浏览器打开 **`http://localhost:8080`**，免登录、只读。
+
+- 静态页由 Spring Boot 托管（`src/main/resources/static/`），已配 `Cache-Control: no-store`，
+  改完前端**不会**吃到旧缓存。
+- 前端 10s / 30s 轮询。
+- 7 个页面：总览、持仓、候选池、成交与订单、收益曲线、机器监控、异常与告警、当前参数。
+
+## 3. 启动后的时间线
+
+```
+3s  篮子同步        →  5s  实时费率     →  8s  历史费率
+10s 交易对规则      →  15s 手续费率(mock 跳过)
+20s 策略首次评估 + 主机首次采样
+30s 首次资金费结算扫描 + 首条净值快照
+之后：每小时评估 / 每小时净值快照 / 每 1 分钟资金费结算扫描
+      每 1 分钟主机采样 / 每 5 分钟看门狗检查
+```
+
+顺序不能乱：**篮子同步必须早于费率采集**，否则第一次采集用的是旧篮子。
+
+## 4. 日常运维
+
+### 4.1 每天看什么
+
+| 检查项 | 在哪看 | 异常信号 |
+| --- | --- | --- |
+| 策略是否还在跑 | 看门狗邮件；后台总览的"最近评估时间" | 超过 2.5 小时没评估 → 已发告警 |
+| 权益与回撤 | `/api/admin/overview` | 回撤接近 5% |
+| 保证金率 | 同上 | 接近 0.5 预警线 |
+| 是否有熔断 | 同上 `halted` 字段 + `/api/admin/events` | 熔断需人工排查后重启 |
+| 资金费是否在入账 | `/api/admin/funding-income` | 连续几个结算点没有新记录 |
+| 单边敞口 | 日志关键词 `单边敞口` / `体检` | 出现即需人工确认 |
+| 机器资源 | `/api/admin/host` | 看 `swap_used_bytes` 是否增长（内存"满"是 macOS 文件缓存，正常） |
+
+### 4.2 重开模拟盘（想从零开始）
+
+删掉这几处的 mock 数据（`source='mock'`）：`mock_account`、`mock_position`、
+`trade_order`、`trade_fill`、`funding_income`、`account_balance_snapshot`。
+
+⚠️ `mock_account.initial_usdt` **首次初始化后不再覆盖**，是收益率的分母。
+
+### 4.3 远程运维（Windows → Mac）
+
+已配好：**Tailscale**（Mac 地址形如 `100.69.19.17`）+ macOS 屏幕共享（VNC 5900）+ SSH（22）。
+
+- Windows 侧装 Tailscale（同账号）+ 任意 VNC 客户端，连 `100.x.x.x:5900`；
+- 或 `ssh chenwu@100.x.x.x` 做命令行运维；
+- **建议配 HDMI 虚拟显示器诱骗器**，否则无头 Mac 的远程桌面分辨率很低。
+
+### 4.4 开发环境注意
+
+- **本机（Windows）只有 JDK 21，项目要求 JDK 24**，且构建校验要 `bash`。
+  → **在 Windows 上改代码可以，但编译与测试必须在 Mac 上跑**。
+- **Mac 休眠会让程序"冻结"**（线程停、定时任务暂停、网络断），唤醒后继续但不补跑错过的任务。
+  最危险的情况是卡在两条腿下单之间。解决：跑程序时套 `caffeinate -i`（launchd 里已配 nosleep 服务）。
+
+## 5. 排错清单
+
+> 只留"还会再遇到"的。一次性环境问题（bash 3.2 变量、首次下载 surefire、zsh `path`）已删。
+
+### 5.1 Flyway checksum mismatch
+
+- **现象**：启动报 migration checksum 不匹配。
+- **原因**：改了**已执行过**的迁移脚本。
+- **解决**：schema 冻结后**一律只加新脚本，不改旧的**。（设计期例外：可改 `V1` 并重置测试库。）
+
+### 5.2 改了 `application-local.yml` 但配置不生效
+
+- **现象**：外置配置被 `application.yml` 里的空值覆盖。
+- **原因**：`application.yml` 优先级**高于**外置文件，里面的 `password: ${DB_PASSWORD:}` 会盖掉真密码。
+- **解决**：`application.yml` 里**绝不写** `password` 这一项；环境变量优先级本就高于配置文件。
+
+### 5.3 用 mysql 命令行连库报 `Access denied`（密码是对的）
+
+- **原因**：YAML 里的密码**带引号**（`password: "xxxx"`），Spring 读时会去引号，手工 `sed` 出来的不会。
+- **解决**：取密码时顺手去引号；命令行连库只用 `MYSQL_PWD` 传，别写进命令历史。
+- **安全提醒**：取密钥时**只取值、绝不 echo 全文件**。历史上曾因掩码写错，把 DB 密码、
+  Bitget 密钥、QQ 授权码打印进了对话上下文（见 `AGENTS.md` 安全红线）。
+
+### 5.4 Bitget `40008 请求时间戳过期`
+
+- **原因**：**重试时复用了旧的时间戳和签名**。签名里含时间戳，重试必须重新签名。
+- **解决**：时间戳与签名在**每次尝试内部**生成。
+
+### 5.5 `SSLHandshakeException` / `Connection reset`
+
+- **原因**：网络抖动导致 TLS 握手被重置，属**瞬时故障**。
+- **解决**：`HttpRetry` 指数退避重试（1s → 2s → 4s，最多 3 次）；**业务错误不重试**。
+- **注意**：HTTP 超时（`bitget.connect-timeout-ms` / `read-timeout-ms`）必须设。
+  默认的 JDK HttpClient 不超时，一旦对端连接半开，本地读会**永久挂起**并把线程和锁一起卡死
+  ——2026-10-06 后台打不开、mock 十几小时不结算就是这个原因。
+
+### 5.6 下单被拒：精度 / 余额
+
+参见 [`strategy.md`](strategy.md) 第 10.4 节。核心三条：**向下取整、按乘数对齐、规则从库里读**。
+
+### 5.7 日志说两腿都"已提交"，账户里只有一条腿
+
+- **根因**：只判断了"下单请求是否被受理"，**没有反查实际成交量**。
+- **解决**：下单后必须 `order-info` by `clientOid` 取 `cumExecQty`；一腿没成就用更宽缓冲补；
+  补不上就回退已成交腿。**只有两腿实际成交量都 > 0 才算成功。**
+- **注意**：这是最危险的一类 bug——**日志说没问题，账户里却是裸敞口**。
+
+### 5.8 程序活着但什么都不干（后台打不开、不调仓、不结算）
+
+- **特征**：没有异常、没有熔断、日志停在某个外部请求上。
+- **原因**：连接半开导致读永久挂起，持锁线程卡死，定时任务线程池被占满。
+- **怎么发现**：看门狗（心跳停摆 > 2.5 小时 → 邮件）。
+- **怎么处理**：查线程栈，必要时重启（mock 状态从数据库恢复）。
+
+## 6. 告警配置速查
+
+| 通道 | 配置段 | 说明 |
+| --- | --- | --- |
+| 邮件 | `alert.mail.*` | SMTP 密码在仓库外；同一主题节流 `cooldown-seconds: 300` |
+| 瞬时网络失败提醒 | `alert.transient-failures-before-warning: 6` | 不熔断，只提醒 |
+| 看门狗 | `alert.watchdog.*` | 独立守护线程，只读内存不碰网络 |
+| 负资金费 | `alert.negative-funding.*` | 只发邮件，**不自动平仓** |
+
+邮件服务商换掉只需改 `host` / `port` / `username`；`port=465` 走 SSL，`587` 自动 STARTTLS。

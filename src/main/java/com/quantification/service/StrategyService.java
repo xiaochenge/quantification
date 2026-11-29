@@ -20,7 +20,7 @@ import org.springframework.stereotype.Service;
 /**
  * 策略与调仓（模块 4）：把"候选币排序"变成"目标仓位"。
  *
- * <p>规则（见 docs/phase-2-strategy-design.md 模块 4/5 定稿）：
+ * <p>规则（见 docs/strategy.md 第 3 节）：
  * <ol>
  *   <li>取净年化 ≥ 建仓门槛的候选，按净年化排序取前 N 个（N = max-holdings）；</li>
  *   <li>按 24h 成交额分配权重，单币权重不超过上限（超出部分不追补，直接压低总投入）；</li>
