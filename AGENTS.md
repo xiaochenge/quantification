@@ -155,4 +155,5 @@ com.quantification
 | 启动失败 / Flyway / 连不上库 | `docs/operations.md` 第 5 节 |
 | 后台页面不对 / 接口返回怪 | `docs/operations.md` 第 2 节 + 浏览器 Network |
 | 某张表谁在写 | `docs/database-tables.md` 第 8 节 |
+| 日志文件一直变大 / 归档没生效 | `docs/operations.md` 第 6 节 |
 | 接下来做什么 | `docs/roadmap.md` |

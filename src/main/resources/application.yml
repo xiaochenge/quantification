@@ -172,6 +172,29 @@ host-monitor:
   sample-interval-ms: 60000      # 每 1 分钟采一条（90 天约 13 万行，很小）
   disk-path: /                   # 监控哪个路径所在磁盘的容量
 
+# ============================================================
+# 日志归档（运维）：logs/app.out.log / app.err.log 不是 logback 写的，而是 launchd 把进程
+# 的 stdout / stderr 直接重定向过去的，launchd 没有任何滚动策略，所以文件会一直变大
+# （跑几个月能到几个 GB）。这里由程序自己定期"压缩归档 + 原地截断 + 清理过期"。
+#
+# 为什么是"截断"而不是"改名"：文件被 launchd 以追加方式持有 fd，改名后 fd 仍指向同一个
+# inode，后续日志会继续写进那个归档文件，新的 app.out.log 反而不会出现。
+#
+# 代价：复制与截断之间有毫秒级窗口，这期间写入的日志会丢；换来的是不用重启就能回收日志。
+# 手工触发：POST /api/admin/maintenance/log-archive
+# ============================================================
+log-archive:
+  enabled: true
+  log-dir: logs                  # 相对工作目录（launchd 的 WorkingDirectory 是仓库根）
+  files: app.out.log,app.err.log # 要归档的文件（逗号分隔）
+  archive-dir: logs/archive      # 归档目录（.gz 文件按"原文件名.时间戳.gz"命名）
+  initial-delay-ms: 300000       # 启动 5 分钟后第一次检查，错开启动时的采集高峰
+  check-interval-ms: 3600000     # 之后每小时醒一次；是否真归档由下面两条决定
+  interval-days: 7               # 常规节奏：每 7 天归档一次（跨重启按归档文件时间推断）
+  retention-days: 90             # 归档保留 90 天（约 3 个月），过期的自动删除
+  min-size-mb: 5                 # 小于 5MB 不归档，避免攒一堆空档
+  max-size-mb: 200               # 超过 200MB 立即归档，不等满 7 天（防止单文件失控）
+
 # 风控（模块 6）
 risk:
   max-drawdown: 0.05             # 账户权益从峰值回撤 5% → 全平并停止策略

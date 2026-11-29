@@ -46,6 +46,7 @@
 | 9 | simulation 模拟交易 | ✅ | 自建 mock 长期运行中；**官方模拟盘（DEMO）已弃用** |
 | 10 | admin 管理后台 | ✅ | 免登录只读，7 个页面 + 机器监控 |
 | 11 | **astock A股情报监控** | 📋 **规划** | 见第 9 节；与交易系统完全隔离 |
+| — | 运维：日志归档 | ✅ | 每周把 `logs/app*.log` 压缩归档，保留 90 天（见 `operations.md` 第 6 节） |
 
 ## 5. 系统架构
 
@@ -125,7 +126,7 @@ Bitget ⇄ bitget(自建客户端) ⇄ exchange(网关) → strategy / risk → 
 | JSON | Jackson 3（`tools.jackson`，注解仍是 `com.fasterxml.jackson.annotation`） |
 | 前端 | Vue 3 + Element Plus + ECharts，**CDN 引入、免构建**（无 node 依赖），静态托管 |
 | 交易所接入 | **自建轻量客户端**（不引官方 SDK：未发布到 Maven，且是 Java 8 老依赖，JDK 24 编不过） |
-| 测试 | JUnit 5，当前 **37 个单测** / 6 个测试类 |
+| 测试 | JUnit 5，当前 **47 个单测** / 7 个测试类 |
 | 主机监控 | JDK `OperatingSystemMXBean`（CPU/内存）+ `File` 容量（磁盘）+ `sysctl vm.swapusage`（macOS 交换区） |
 
 ## 8. 部署形态
