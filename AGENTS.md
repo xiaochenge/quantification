@@ -25,6 +25,7 @@
 | [docs/database-tables.md](docs/database-tables.md) | 18 张表的作用 / 读写方 / 关键字段 / 数据流 |
 | [docs/operations.md](docs/operations.md) | 打包启动、launchd、后台、日常巡检、排错清单 |
 | [docs/roadmap.md](docs/roadmap.md) | 待办优先级、maker 改造 4 阶段、验收标准、明确不做的事 |
+| [docs/astock-design.md](docs/astock-design.md) | **A股投资池模块设计（草案，讨论中）**：定位、入池规则、推送状态机、表草案、待定项 |
 | [docs/api-endpoints.md](docs/api-endpoints.md) | Bitget UTA 接口速查 |
 | [docs/README.md](docs/README.md) | 文档地图与维护规则 |
 

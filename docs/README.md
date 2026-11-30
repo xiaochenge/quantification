@@ -17,6 +17,7 @@
 | 4 | [`operations.md`](operations.md) | 怎么打包启动、怎么盯、坏了怎么查 | 运维、排障、部署 |
 | 5 | [`roadmap.md`](roadmap.md) | 接下来做什么、验收标准、明确不做什么 | 排期、领任务 |
 | 6 | [`api-endpoints.md`](api-endpoints.md) | Bitget UTA 接口清单与关键结论 | 接新接口时查 |
+| 7 | [`astock-design.md`](astock-design.md) | **A股投资池模块设计（草案，讨论中）**：定位、入池规则、推送状态机、表草案 | 做 A股模块前必读 |
 
 ## 每份文档的边界（避免又写重复）
 
@@ -28,6 +29,7 @@
 | `database-tables.md` | 表与字段、读写方、数据流 | 不写业务规则 |
 | `operations.md` | 运行、部署、运维、排错 | 不写策略逻辑 |
 | `roadmap.md` | 待办、实施阶段、验收标准 | 不重复已完成事项的细节 |
+| `astock-design.md` | A股模块的定位、规则、状态机、表草案 | 不写交易策略（那是另一个系统） |
 
 ## 维护规则
 
