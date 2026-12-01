@@ -175,18 +175,21 @@ Bitget ⇄ bitget(自建客户端) ⇄ exchange(网关) → strategy / risk → 
 - 表：`astock_dividend`、`astock_financial`、`astock_quote`、`astock_pool_event`、`astock_push_log`
   （随 `V10` 建，见 [`database-tables.md`](database-tables.md) 第 9 节）。
 - **本模块首个写操作**：后台「已接收」确认（`POST /api/admin/astock/ack`）。
+- 运维接口：`POST /api/admin/astock/run[?force=true]`（手工跑一轮 / 当天补数据不重发信）、
+  `GET /api/admin/astock/admission?code=`（**为什么没进池**：A~E 每条规则明细）。
 - 后台已按业务拆成三个菜单组：**资金费率套利** / **A股投资池**（投资池与确认、全市场扫描、推送记录）/ **系统**（两模块共用）。
+- 部署：代码在 Windows 改、Mac mini 运行（launchd）。流程见 [`operations.md`](operations.md) 第 8 节。
 
 包结构（`src/main/java/com/quantification/astock/`）：
 
 | 子包 | 内容 |
 | --- | --- |
-| `client` | `AstockEastMoneyClient`：东财 5 个接口 + 节流 + 重试 + 交易日判定 |
+| `client` | `AstockEastMoneyClient`：东财 6 个接口 + 节流 + 重试 + 入口降级 + gzip + 交易日判定 |
 | `entity` / `mapper` | 5 张表对应的实体与 MyBatis Mapper |
 | `rule` | `AstockRuleEngine`（A~E 规则）、`AstockDividendMath`（DPS 口径）、`AstockAdmission` |
-| `service` | 分红/行情/财务采集与落库、`AstockPoolService`（状态机）、`AstockPushService`（邮件）、`AstockMailSender` |
+| `service` | 分红/行情/财务采集与落库、`AstockPoolService`（状态机）、`AstockPushService`（邮件）、`AstockMailSender`、`AstockAdmissionService`（诊断） |
 | `job` | `AstockDailyJob`：每交易日 12:00 的完整流水线（跑在专用单线程里） |
-| `web` | `AstockController`：后台读取 + 「已接收」 |
+| `web` | `AstockController`：后台读取 + 「已接收」+ 手工跑 + 诊断 |
 
 ### 9.4 一期已知限制（写进文档，别当成 bug）
 
@@ -198,6 +201,9 @@ Bitget ⇄ bitget(自建客户端) ⇄ exchange(网关) → strategy / risk → 
 | 每日请求数：稳态 <200 次；**季报季会突发**（候选股补拉财务） | 东财限流风险 | 已有单轮上限 `astock.max-financial-fetch-per-run` 与 300ms 节流 |
 | 除权期用"工作日 ≤3"近似交易日 | 节假日会多冻结一两天（偏保守，不会误报） | 需要精确时接入交易日历 |
 | 没有池子变化的交易日**不发邮件** | 少收噪声邮件（设计 6.3 说"每交易日发一封"，这里刻意收敛） | 想每天收一封就把 `AstockDailyJob` 的跳过分支去掉 |
+| **首轮冷启动约 85 分钟**（2026-12-01 实测：分红 2.5 + 行情 4.5 + 财务 78） | 只影响第一次跑/清缓存后 | 用分红规则预筛后再补财务，可压到几分钟 |
+| 当前 launchd 服务跑 **`local` profile → `quantification_test` 库** | 数据在测试库，不是生产库 | 切 `prod` 改 plist，不改代码 |
+| 首日只入池 1 只（600007 中国国贸 5.01%） | 可能规则偏严（银行 A3、公用事业负债率） | 跑几周看分布再复核阈值 |
 
 ### 9.5 隔离红线（与交易系统同级）
 

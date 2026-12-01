@@ -14,7 +14,7 @@
 | 1 | [`project.md`](project.md) | 项目是什么、业务目标、架构分层、模块进度、A股模块规划 | 任何时候，先建立全局认知 |
 | 2 | [`strategy.md`](strategy.md) | 现在怎么选币、怎么下单、怎么兜底、订单纪律、已知限制 | **动策略/执行/风控代码前必读** |
 | 3 | [`database-tables.md`](database-tables.md) | 每张表干什么、谁写谁读、关键字段 | **改任何表结构前必读** |
-| 4 | [`operations.md`](operations.md) | 怎么打包启动、怎么盯、坏了怎么查 | 运维、排障、部署 |
+| 4 | [`operations.md`](operations.md) | 怎么打包启动、怎么盯、坏了怎么查、**怎么远程部署到 Mac** | 运维、排障、部署 |
 | 5 | [`roadmap.md`](roadmap.md) | 接下来做什么、验收标准、明确不做什么 | 排期、领任务 |
 | 6 | [`api-endpoints.md`](api-endpoints.md) | Bitget UTA 接口清单与关键结论 | 接新接口时查 |
 | 7 | [`astock-design.md`](astock-design.md) | **A股投资池模块设计（v0.2，一期已实现）**：定位、入池规则、推送状态机、表结构、数据源、落地差异 | 做 A股模块前必读 |

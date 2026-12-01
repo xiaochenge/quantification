@@ -125,21 +125,22 @@ funding-yield:
 
 ## 6. 事项 5：A股投资池筛选（模块 11）
 
-**状态：✅ 一期已实现（2026-11-30）**，与交易系统完全隔离。
+**状态：✅ 一期已实现并上线（2026-11-30 代码 / 2026-12-01 部署到 Mac mini）**，与交易系统完全隔离。
 
 **定位**：用**财务数据**判断 A 股能否进入投资池 + 每天推送池子进出，不下单。
-**详细设计：[`astock-design.md`](astock-design.md)。落位与已知限制：[`project.md`](project.md) 第 9 节。**
+**详细设计：[`astock-design.md`](astock-design.md)（上线记录见 13.6）。部署流程：[`operations.md`](operations.md) 第 8 节。**
 
 已交付：
 
 | 项 | 落点 |
 | --- | --- |
 | 5 张表 | `V10__create_astock_tables.sql`（见 `database-tables.md` 第 9 节） |
-| 采集 | `astock/client/AstockEastMoneyClient`（行情/分红/指标/资产负债/现金流/交易日） |
-| 规则 A~E | `astock/rule/AstockRuleEngine`（以凌霄标定，39 个单测覆盖） |
+| 采集 | `astock/client/AstockEastMoneyClient`（行情/分红/指标/资产负债/现金流/交易日；入口降级 + gzip + 重定向） |
+| 规则 A~E | `astock/rule/AstockRuleEngine`（以凌霄标定，47 个 A股单测覆盖） |
 | 状态机 + 三类出池原因 | `astock/service/AstockPoolService` |
 | 12:00 推送（幂等） | `astock/job/AstockDailyJob` + `AstockPushService`（专用单线程，不占调度池） |
-| 后台「已接收」+ 可视化 | 后台拆成 **资金费率套利 / A股投资池 / 系统** 三组菜单；A股含 投资池与确认（单条/批量）、全市场扫描（行情层全量 + 股息率排行）、推送记录。接口 `POST /api/admin/astock/ack`、`GET /api/admin/astock/{scan,events,unconfirmed,pool,push-log}` |
+| 后台「已接收」+ 可视化 | 后台拆成 **资金费率套利 / A股投资池 / 系统** 三组菜单；A股含 投资池与确认（单条/批量）、全市场扫描（行情层全量 + 股息率排行）、推送记录 |
+| 运维接口 | `POST /api/admin/astock/run[?force=true]`（手工跑/补数据）、`GET /api/admin/astock/admission?code=`（为什么没进池）、`GET /api/admin/astock/{scan,events,unconfirmed,pool,push-log}`、`POST /api/admin/astock/ack` |
 
 验收对照（设计 12.2）：
 
@@ -148,17 +149,23 @@ funding-yield:
 - [x] 同一天重复跑只发一封（`astock_push_log` 批次标记行 + `countBatch`）
 - [x] 除权日 ±3 个交易日内不产生事件（`AstockDividendServiceTest`）
 - [x] 后台「已接收」后从推送消失、状态变化后重新出现（事件只追加，确认只对当前状态有效）
-- [ ] 全市场实测"10 分钟内完成、请求数 < 200"：**待真机跑一天后确认**（稳态符合，季报季会突发）
+- [x] 全市场实测（2026-12-01，Mac）：行情 5216 只、有分红 3390 只、≥4.7% 238 只、
+      评估 232 只、入池 1 只（600007 中国国贸 5.01%）；**首轮冷启动约 85 分钟**，
+      其中财务补数 ~78 分钟 —— 稳态待次日验证，见 `astock-design.md` 13.6
 
-**仍未做**（不阻塞，见 `project.md` 9.4）：
+**仍未做**（不阻塞，见 `project.md` 9.4 与 `astock-design.md` 13.6）：
 
 | # | 事项 | 说明 |
 | --- | --- | --- |
-| 1 | 质押比例（E4）、立案/谴责（E5）数据源 | 现标「未核验」，不阻断结论 |
-| 2 | 特别分红剔除（设计 10.1-2） | 靠 A3/A6 兜底 |
-| 3 | 银行/公用事业特判 | 先不特判，跑一段时间看误杀率 |
-| 4 | 出池滞回 4.7% 复核 | 跑一个月再定 |
-| 5 | 邮件一键确认 | 设计明确暂不做 |
+| 1 | **首轮冷启动 85 分钟** | 建议先用分红规则（A1/A2/A3/A4 只依赖分红表）预筛，只对预筛通过的补财务，可压到几分钟 |
+| 2 | 诊断结果没进 UI | `/astock/admission` 接口已有，扫描页缺"为什么没进池"弹窗 |
+| 3 | 池子规模复核 | 首日只入池 1 只；若长期 0~2 只，要复核 A3（银行 40% 下限）与 B1（银行口径）是否误杀 |
+| 4 | 质押比例（E4）、立案/谴责（E5）数据源 | 现标「未核验」，不阻断结论 |
+| 5 | 特别分红剔除（设计 10.1-2） | 靠 A3/A6 兜底 |
+| 6 | 银行/公用事业特判 | 先不特判，跑一段时间看误杀率 |
+| 7 | 出池滞回 4.7% 复核 | 跑一个月再定 |
+| 8 | 生产库切换 | 当前 launchd 用 `local` profile（`quantification_test`），切 `prod` 要改 plist |
+| 9 | 邮件一键确认 | 设计明确暂不做 |
 
 ## 7. 事项 6：risk 的高频轮询
 

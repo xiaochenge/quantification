@@ -375,7 +375,7 @@ AkShare（Python；但它的源码可作"接口地图"参考）、东财妙想 M
 | 建表 | `src/main/resources/db/migration/V10__create_astock_tables.sql` |
 | 代码 | `src/main/java/com/quantification/astock/`（client / entity / mapper / rule / service / job / web） |
 | 配置 | `application.yml` 的 `astock.*`（阈值、cron、节流、单轮上限） |
-| 测试 | `src/test/java/com/quantification/astock/`（39 个用例，含凌霄标定与三类出池原因） |
+| 测试 | `src/test/java/com/quantification/astock/`（47 个 A股用例；全套 94 个） |
 | 接口自检 | `AstockLiveProbe`（联网跑一遍解析，surefire 不会跑它） |
 | 文档 | `database-tables.md` 第 9 节、`project.md` 第 9 节、`roadmap.md` 第 6 节 |
 
@@ -409,6 +409,9 @@ AkShare（Python；但它的源码可作"接口地图"参考）、东财妙想 M
 | 13 | 2.1「最近一个完整会计年度、已实施」 | 增加**新鲜度窗口** `astock.dps-max-age-months=15`：年报方案除权日距今超过 15 个月的，不当作当前股息率；A1 同时要求"最近两个年度真的派过现" | 首轮真实运行踩到：振东制药用 2021 年度（2022-05 除权）的 2.8 元算出 **67%** 股息率，万科用 2022 年度（2023-08 除权）的 0.68 元算出 **21%** —— 都是停发多年后的假信号，会把池子污染成"高息垃圾股集中营" |
 | 14 | 9 章只写了一个行情接口地址 | 行情入口**自动降级**：`82.push2` → `push2delay` → `push2`，记住上次成功的那个 | 东财按出口 IP / 时段把请求 302/502 到不同节点：Mac 上实测 `push2`(https)=302、`push2`(http)=502、`82.push2`(http)=200。硬编码单入口撑不住 CDN 调度 |
 | 15 | 9.1「每天请求 < 100 次」的耗时假设 | 首轮真实运行耗时：分红同步 ~2.5 分钟、行情 ~4.5 分钟、候选财务 ~20~40 分钟（238 只 × 3 接口，实测单请求 1~4 秒） | 稳态只补"缓存超过 100 天"的股票，几分钟内跑完；首轮慢是冷启动，`max-financial-fetch-per-run=400` 兜底 |
+| 16 | 9 章「Java 直接 HTTP」 | HTTP 层做了三件事：`followRedirects(ALWAYS)`、行情入口降级、**gzip 解码** | 东财会 302 到就近节点、对字段多的接口（银行）返回 gzip；JDK 默认既不跟随重定向也不解压 —— 分别报 `HTTP 302` 与 `Illegal character ((CTRL-CHAR, code 31))` |
+| 17 | 9 章「财务主要指标接口 ✅ 100+ 期」 | 实测该接口 `page/pageNumber/pageSize` **全部无效**，每种 `type` 只给一页 9 行；实现取 `type=0`（近 9 个季度）+ `type=1`（近 9 个年报）合并去重 | 只取 `type=0` 时年报最多 2 期，B1「5 年累计」必然失败 → 全市场 **0 只入池**（2026-12-01 实测踩到，用诊断接口才定位到） |
+| 18 | （部署踩坑记录）`@ConfigurationProperties` | 参数 record 必须带该注解；`@EnableConfigurationProperties` 只负责注册，不负责标记 | 缺注解时应用**启动即失败**（`No ConfigurationProperties annotation found`），2026-12-01 上线时服务停了约 1.5 分钟；已补注解 + 单测断言 |
 
 ### 13.4 怎么跑、怎么验
 
@@ -428,6 +431,9 @@ AkShare（Python；但它的源码可作"接口地图"参考）、东财妙想 M
    - `GET /api/admin/astock/push-log?date=2026-11-30`
    - `POST /api/admin/astock/ack`，body：`{"ids":[1,2,3]}`
    - `POST /api/admin/astock/run`（运维用：手工异步跑一轮，建议 11:30 之后；当天跑过后 12:00 不再重复推）
+   - `POST /api/admin/astock/run?force=true`（当天已推过时只补数据，**不重复发信**）
+   - `GET /api/admin/astock/admission?code=002884&date=2026-12-01`（**为什么没进池**：A~E 每条规则的
+     PASS/FAIL/UNCHECKED；只读、只用缓存数据，不联网）
 5. **接口自检**（怀疑东财改字段时）：
    `mvn -q test-compile` 后运行 `com.quantification.astock.AstockLiveProbe`
    （见 13.5 的命令），应打印行情 5000+ 只、凌霄分红/指标/资产负债/现金流各字段。
@@ -457,3 +463,37 @@ java -cp "target/classes;target/test-classes;$(cat target/cp.txt)" \
 
 > `target/cp.txt` 由 `mvn dependency:build-classpath -Dmdep.outputFile=target/cp.txt` 生成。
 > **注意**：正式验收仍需在 Mac（JDK 24）上跑一次 `./mvnw clean test`。
+
+### 13.6 一期上线记录（2026-12-01，Mac mini）
+
+**分支/提交**：`feature/astock-monitor`，从 `663a6e3`（一期功能）到 `19f47a5`（文档），
+期间 6 个修复全部来自真实运行暴露的问题（见 13.3 第 13~18 条）。
+部署流程见 [`operations.md`](operations.md) 第 8 节。
+
+**首轮真实数据**（2026-12-01，11:30 收盘价，库 `quantification_test`）：
+
+| 指标 | 实测 |
+| --- | --- |
+| 行情覆盖 | **5216** 只（停牌 349 只跳过） |
+| 有可用分红（能算股息率） | **3390** 只（新鲜度窗口过滤掉 951 只"停发多年"的） |
+| 股息率 ≥ 4.7% / ≥ 5% | **238** / **194** 只 |
+| 财务准入评估 | 232 只（6 只数据异常） |
+| 入池 | **1 只：600007 中国国贸，5.01%** |
+| 首轮耗时 | 分红 2.5 min + 行情 4.5 min + 财务 ~78 min（冷启动）= 约 85 分钟 |
+| 邮件 | 12:18 一封（入池 0 / 数据异常 6）；`force` 补数据按设计**不发第二封** |
+| 数据库 | 该 launchd 服务跑 `local` profile → `quantification_test`（不是 prod） |
+
+**为什么只入池 1 只**：不是 bug，是规则在做事。抽查结果（诊断接口）：
+招商银行 A3 分红率 35.4%（<40%）、荣晟环保 A3 241%（>95%）、双汇发展 A3 98.4%、
+汇洁股份 A1 连续分红仅 4 年、凌霄泵业 D1 毛利率累计下滑（正是第 5 章的预期结论）。
+银行被 A3 卡住、公用事业被资产负债率卡住 —— 与 10.2 预警的风险一致。
+
+**一期已知待办**：
+
+| # | 事项 | 说明 |
+| --- | --- | --- |
+| 1 | 首轮冷启动慢（~85 分钟） | 建议"先用分红规则预筛、只对预筛通过的补财务"，可压到几分钟 |
+| 2 | 诊断结果没进 UI | `/admission` 已有接口，扫描页还缺"为什么没进池"弹窗 |
+| 3 | 池子规模可能过小 | 跑几周看分布：若长期 0~2 只，需复核 A3（银行 40% 下限）与 B1（银行口径） |
+| 4 | E4/E5 数据源 | 质押比例、立案/谴责仍标"未核验" |
+| 5 | 生产库切换 | 目前 launchd 用 `local` profile，要切 `prod` 需改 plist |
