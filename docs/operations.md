@@ -48,6 +48,11 @@ tail -f logs/app.out.log logs/app.err.log                                # 看�
 > 手工跑一轮 A股任务（运维/验证用，**建议 11:30 之后**，否则用的是盘中价）：
 > `curl -X POST http://127.0.0.1:8080/api/admin/astock/run`
 > —— 异步执行，跑完刷新「A股 / 全市场扫描」看结果；当天跑过之后 12:00 不会再重复推（幂等）。
+> 当天已经推过、但仍要补数据时：`curl -X POST "http://127.0.0.1:8080/api/admin/astock/run?force=true"`
+> —— 只补行情/财务/事件，**不会重复发信**。
+>
+> 池子为空想知道原因：`curl "http://127.0.0.1:8080/api/admin/astock/admission?code=002884"`
+> —— 把 A~E 每条规则的通过/不通过/未核验摊开（只读、用缓存数据，不联网）。
 
 ## 3. 启动后的时间线
 
