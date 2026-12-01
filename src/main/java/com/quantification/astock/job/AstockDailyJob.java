@@ -1,0 +1,347 @@
+package com.quantification.astock.job;
+
+import com.quantification.astock.AstockProperties;
+import com.quantification.astock.client.AstockEastMoneyClient;
+import com.quantification.astock.entity.AstockDividend;
+import com.quantification.astock.entity.AstockFinancial;
+import com.quantification.astock.entity.AstockPoolEvent;
+import com.quantification.astock.entity.AstockQuote;
+import com.quantification.astock.mapper.AstockPushLogMapper;
+import com.quantification.astock.model.AstockEventType;
+import com.quantification.astock.rule.AstockAdmission;
+import com.quantification.astock.rule.AstockRuleEngine;
+import com.quantification.astock.service.AstockDividendService;
+import com.quantification.astock.service.AstockFinancialService;
+import com.quantification.astock.service.AstockPoolService;
+import com.quantification.astock.service.AstockPushService;
+import com.quantification.astock.service.AstockQuoteService;
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+
+/**
+ * A 股每日任务（设计 6.3、9.1）：每交易日 12:00 跑一遍完整流水线。
+ *
+ * <p><b>流水线</b>：同步分红 → 拉行情算股息率 → 定候选集 → 补财务 → 规则判定 →
+ * 状态机出事件 → 组邮件推送 → 落推送日志。
+ *
+ * <p><b>隔离红线</b>（project.md 9.4）：这里发生的任何异常都<b>只记日志</b>，
+ * 绝不调用 {@code riskService.halt()}、绝不阻塞交易链路。所以：
+ * <ol>
+ *   <li>定时方法只把任务丢进专用单线程执行器（{@code astock-worker-*}），立即返回，
+ *       不占用 Spring 那个只有 4 个线程的调度池；</li>
+ *   <li>单只股票失败只记为"数据异常"，不影响其它股票；</li>
+ *   <li>整轮失败只写 ERROR 日志，不抛出、不重试到天荒地老。</li>
+ * </ol>
+ *
+ * <p><b>幂等</b>：同一 (日期, 12:00) 已经成功推送过就直接跳过（失败不算发过，可当天重跑补发）。
+ */
+@Component
+public class AstockDailyJob {
+
+    private static final Logger log = LoggerFactory.getLogger(AstockDailyJob.class);
+
+    /** 统一时区。 */
+    private static final ZoneId ZONE = ZoneId.of("Asia/Shanghai");
+
+    /** 分红同步回看年数（够算 LF DPS、3 年 DPS 变化、5 年连续分红）。 */
+    private static final int DIVIDEND_YEARS_BACK = 5;
+
+    private final AstockProperties properties;
+    private final AstockEastMoneyClient client;
+    private final AstockDividendService dividendService;
+    private final AstockQuoteService quoteService;
+    private final AstockFinancialService financialService;
+    private final AstockRuleEngine ruleEngine;
+    private final AstockPoolService poolService;
+    private final AstockPushService pushService;
+    private final AstockPushLogMapper pushLogMapper;
+    private final ExecutorService astockExecutor;
+
+    /** 防止"上一轮还没跑完又来一轮"（cron 重入 / 手工触发）。 */
+    private final AtomicBoolean running = new AtomicBoolean(false);
+
+    public AstockDailyJob(AstockProperties properties,
+                          AstockEastMoneyClient client,
+                          AstockDividendService dividendService,
+                          AstockQuoteService quoteService,
+                          AstockFinancialService financialService,
+                          AstockRuleEngine ruleEngine,
+                          AstockPoolService poolService,
+                          AstockPushService pushService,
+                          AstockPushLogMapper pushLogMapper,
+                          @Qualifier("astockExecutor") ExecutorService astockExecutor) {
+        this.properties = properties;
+        this.client = client;
+        this.dividendService = dividendService;
+        this.quoteService = quoteService;
+        this.financialService = financialService;
+        this.ruleEngine = ruleEngine;
+        this.poolService = poolService;
+        this.pushService = pushService;
+        this.pushLogMapper = pushLogMapper;
+        this.astockExecutor = astockExecutor;
+    }
+
+    /**
+     * 每交易日 12:00 触发（cron 来自 application.yml，可改）。
+     *
+     * <p>只负责"排队"，真正的活在执行器线程里干：这样即使采集跑了 15 分钟，
+     * 也不会把调度池里的其它任务（资金费率、策略评估）堵住。
+     */
+    @Scheduled(cron = "${astock.cron:0 0 12 * * MON-FRI}", zone = "Asia/Shanghai")
+    public void scheduled() {
+        if (!triggerNow()) {
+            log.debug("A股定时触发未受理（可能上一轮还在跑，或 astock.enabled=false）");
+        }
+    }
+
+    /**
+     * 手工触发一轮（运维/上线验证用，对应 {@code POST /api/admin/astock/run}）。
+     *
+     * <p>与定时触发共用同一把 {@code running} 锁：定时与手工不会叠跑，
+     * 也保证同一时间只有一条流水线在写库。
+     *
+     * <p><b>注意</b>：跑过之后当天就不会再自动推（幂等键是"日期 + 12:00"）。
+     * 建议在 <b>11:30 之后</b>手工触发，这样用的就是上午收盘价。
+     *
+     * @return true = 已入队；false = 未启用或已有一轮在跑
+     */
+    public boolean triggerNow() {
+        if (!properties.enabled()) {
+            log.info("A股任务未启用（astock.enabled=false），不触发");
+            return false;
+        }
+        if (!running.compareAndSet(false, true)) {
+            log.warn("A股任务已有一轮在跑，本次触发忽略");
+            return false;
+        }
+        astockExecutor.submit(() -> {
+            try {
+                runOnce(LocalDate.now(ZONE));
+            } catch (Exception e) {
+                // 隔离红线：A股的失败绝不能把交易主程序拖下水
+                log.error("A股每日任务失败（不影响交易主程序）：{}", e.getMessage(), e);
+            } finally {
+                running.set(false);
+            }
+        });
+        return true;
+    }
+
+    /**
+     * 执行一轮完整流水线（可直接调用，便于测试与排障）。
+     *
+     * @param today 运行日（Asia/Shanghai）
+     * @return 本轮摘要
+     */
+    public Summary runOnce(LocalDate today) {
+        if (!properties.enabled()) {
+            return new Summary(today, false, false, 0, "未启用");
+        }
+
+        // 1) 交易日判定：指数没有当天日线就说明今天没开市（节假日调休太多，不硬编码日历）
+        LocalDate latestTradeDate = client.fetchLatestIndexTradeDate();
+        if (latestTradeDate == null || !latestTradeDate.equals(today)) {
+            log.info("A股任务：{} 不是交易日（指数最新日线 {}），跳过", today, latestTradeDate);
+            return new Summary(today, false, false, 0, "非交易日");
+        }
+
+        // 2) 幂等：同一天已经推过就不再折腾
+        if (pushLogMapper.countBatch(today, properties.pushTime()) > 0) {
+            log.info("A股任务：{} 已经推送过，跳过", today);
+            return new Summary(today, true, false, 0, "今天已推过");
+        }
+
+        int year = today.getYear();
+        long startedAt = System.currentTimeMillis();
+
+        // 3) 分红（按年度批量，一次几十页）+ LF DPS
+        dividendService.syncRecentYears(year, DIVIDEND_YEARS_BACK);
+        Map<String, BigDecimal> lfDps = dividendService.lfDpsMap(year, DIVIDEND_YEARS_BACK);
+
+        // 4) 行情 + 股息率
+        quoteService.refresh(today, lfDps);
+
+        Map<String, AstockQuote> quoteByCode = new LinkedHashMap<>();
+        for (AstockQuote quote : quoteService.daily(today)) {
+            quoteByCode.put(quote.getStockCode(), quote);
+        }
+
+        // 5) 候选集：在池的 + 股息率已达出池线的 + 还有未确认事件的
+        Set<String> watch = new TreeSet<>(poolService.currentInPool());
+        for (AstockQuote quote : quoteService.atLeastYield(today, properties.exitYield())) {
+            watch.add(quote.getStockCode());
+        }
+        for (AstockPoolEvent event : poolService.unconfirmed()) {
+            watch.add(event.getStockCode());
+        }
+        log.info("A股任务：{} 候选 {} 只（在池 {} 只），股息率门槛 {}%",
+                today, watch.size(), poolService.currentInPool().size(), properties.exitYield());
+
+        // 6) 财务：只补"缓存过期"的，且单轮有上限（冷启动保护）
+        Map<String, List<AstockFinancial>> financials = financialService.load(new ArrayList<>(watch));
+        Map<String, List<AstockDividend>> dividends = dividendService.loadFor(watch);
+        List<AstockPushService.Anomaly> anomalies = new ArrayList<>();
+        int fetched = 0;
+        int truncated = 0;
+        for (String code : watch) {
+            List<AstockFinancial> cached = financials.getOrDefault(code, List.of());
+            if (!financialService.needsRefresh(cached, today)) {
+                continue;
+            }
+            if (fetched >= financialService.maxFetchPerRun()) {
+                truncated++;
+                continue;
+            }
+            try {
+                financialService.fetchAndSave(code, cached);
+                fetched++;
+                Map<String, List<AstockFinancial>> fresh = financialService.load(List.of(code));
+                if (fresh.containsKey(code)) {
+                    financials.put(code, fresh.get(code));
+                }
+            } catch (RuntimeException e) {
+                log.warn("A股：{} 财务数据拉取失败：{}", code, e.getMessage());
+                anomalies.add(new AstockPushService.Anomaly(code, nameOf(quoteByCode, code), "财务数据拉取失败"));
+            }
+        }
+        if (truncated > 0) {
+            financialService.warnTruncated(truncated);
+        }
+
+        // 7) 逐只判定 + 出事件
+        Set<String> inPoolAfter = new TreeSet<>(poolService.currentInPool());
+        Set<String> evaluated = new TreeSet<>();
+        int created = 0;
+        for (String code : watch) {
+            AstockQuote quote = quoteByCode.get(code);
+            String name = nameOf(quoteByCode, code);
+            List<AstockDividend> rows = dividends.getOrDefault(code, List.of());
+
+            // 除权期冻结：不产生入池/出池事件（设计 6.4）
+            if (dividendService.isInExDateWindow(rows, today)) {
+                anomalies.add(new AstockPushService.Anomaly(code, name, "除权期，股息率波动不计"));
+                continue;
+            }
+            if (quote == null || quote.getClose() == null) {
+                anomalies.add(new AstockPushService.Anomaly(code, name, "停牌或无行情"));
+                continue;
+            }
+            List<AstockFinancial> periods = financials.getOrDefault(code, List.of());
+            if (periods.isEmpty()) {
+                anomalies.add(new AstockPushService.Anomaly(code, name, "财务数据缺失（不判入池/出池）"));
+                continue;
+            }
+            evaluated.add(code);
+
+            try {
+                created += evaluateAndDecide(code, name, quote, rows, periods, inPoolAfter, year, today);
+            } catch (RuntimeException e) {
+                // 隔离：单只股票判定失败只记异常，不能让整轮任务挂掉，更不能影响交易
+                log.warn("A股：{} 判定失败：{}", code, e.getMessage());
+                anomalies.add(new AstockPushService.Anomaly(code, name, "判定失败：" + e.getMessage()));
+            }
+        }
+
+        // 8) 写回当日池子构成（回溯用）
+        quoteService.markPool(today, new ArrayList<>(inPoolAfter));
+
+        // 9) 推送未确认事件
+        List<AstockPoolEvent> unconfirmed = poolService.unconfirmed();
+        Summary summary;
+        if (unconfirmed.isEmpty() && anomalies.isEmpty()) {
+            log.info("A股任务：{} 无池子变化、无数据异常，不发邮件（避免每日噪声）", today);
+            summary = new Summary(today, true, false, created, "无变化，不推");
+        } else {
+            AstockPushService.PushResult result = pushService.push(today, unconfirmed,
+                    new ArrayList<>(quoteByCode.values()), anomalies);
+            summary = new Summary(today, true, result.sent(), created,
+                    result.skipped() ? "今天已推过" : (result.sent() ? "已推送" : "推送未成功"));
+        }
+        long cost = System.currentTimeMillis() - startedAt;
+        log.info("A股任务完成：{} 评估 {} 只、新增事件 {} 条、耗时 {} ms", today, evaluated.size(), created, cost);
+        return summary;
+    }
+
+    /** 取简称，取不到就用代码。 */
+    private static String nameOf(Map<String, AstockQuote> quoteByCode, String code) {
+        AstockQuote quote = quoteByCode.get(code);
+        return quote == null || quote.getStockName() == null ? code : quote.getStockName();
+    }
+
+    /**
+     * 判定一只股票并（必要时）落一条事件。
+     *
+     * <p>抽成独立方法是为了给单只股票套 try/catch：一只票的规则抛错，
+     * 不能把整轮 500 只的判定一起带走。
+     *
+     * @param code        股票代码
+     * @param name        简称
+     * @param quote       当日行情
+     * @param rows        该股分红记录
+     * @param periods     该股财务快照
+     * @param inPoolAfter 当前在池集合（会就地更新）
+     * @param year        当前会计年度
+     * @param today       运行日
+     * @return 新增事件条数（0 或 1）
+     */
+    private int evaluateAndDecide(String code, String name, AstockQuote quote, List<AstockDividend> rows,
+                                  List<AstockFinancial> periods, Set<String> inPoolAfter, int year,
+                                  LocalDate today) {
+        AstockAdmission admission = ruleEngine.evaluate(code, name, today, periods, rows, quote.getListDate());
+        BigDecimal lf = quote.getDpsUsed();
+        String dividendWarning = lf == null ? null
+                : dividendService.downgradeDetail(rows, lf, year).orElse(null);
+        AstockPoolService.Decision decision = AstockPoolService.decide(inPoolAfter.contains(code),
+                quote.getDividendYield(), admission.pass(), admission.failedCode(), admission.failedDetail(),
+                dividendWarning, properties.entryYield(), properties.exitYield());
+        if (!decision.changed()) {
+            return 0;
+        }
+        AstockPoolEvent event = new AstockPoolEvent();
+        event.setStockCode(code);
+        event.setStockName(name);
+        event.setEventType(decision.type().name());
+        event.setReasonType(decision.reasonType().name());
+        event.setReasonCode(decision.reasonCode());
+        event.setReasonDetail(decision.detail());
+        event.setDividendYield(quote.getDividendYield());
+        event.setPrice(quote.getClose());
+        event.setEventTime(LocalDateTime.now(ZONE));
+        poolService.append(event);
+        if (decision.type() == AstockEventType.ENTER) {
+            inPoolAfter.add(code);
+        } else {
+            inPoolAfter.remove(code);
+        }
+        log.info("A股事件：{} {} {}（{}）{}", code, name, decision.type(), decision.reasonCode(), decision.detail());
+        return 1;
+    }
+
+    /**
+     * 一轮任务的摘要。
+     *
+     * @param date         运行日
+     * @param tradingDay   是否交易日
+     * @param pushed       是否推送成功
+     * @param eventsCreated 新增事件条数
+     * @param message      人读结论（跳过原因 / 推送状态）
+     */
+    public record Summary(LocalDate date, boolean tradingDay, boolean pushed, int eventsCreated, String message) {
+    }
+}

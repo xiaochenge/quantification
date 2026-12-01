@@ -45,7 +45,7 @@
 | 8 | pnl 盈亏核算 | ⚠️ 最小版 | `/api/admin/pnl` 有损耗分解；按组结算 / 滚动 7-30-90 天 / 归因 / 基准未做 |
 | 9 | simulation 模拟交易 | ✅ | 自建 mock 长期运行中；**官方模拟盘（DEMO）已弃用** |
 | 10 | admin 管理后台 | ✅ | 免登录只读，7 个页面 + 机器监控 |
-| 11 | **astock A股情报监控** | 📋 **规划** | 见第 9 节；与交易系统完全隔离 |
+| 11 | **astock A股投资池** | ✅ **一期已实现** | 见第 9 节；与交易系统完全隔离 |
 | — | 运维：日志归档 | ✅ | 每周把 `logs/app*.log` 压缩归档，保留 90 天（见 `operations.md` 第 6 节） |
 
 ## 5. 系统架构
@@ -75,7 +75,7 @@ Bitget ⇄ bitget(自建客户端) ⇄ exchange(网关) → strategy / risk → 
 | `mapper` | MyBatis Mapper（注解 SQL） |
 | `entity` | 与表一一对应的实体 |
 | `admin` | 只读 REST 控制器 |
-| `astock` | **规划中**：A股情报监控（与交易系统零耦合） |
+| `astock` | A股投资池（一期已实现，与交易系统零耦合） |
 
 ### 5.3 已弃用：Bitget 官方模拟盘（DEMO）
 
@@ -140,15 +140,15 @@ Bitget ⇄ bitget(自建客户端) ⇄ exchange(网关) → strategy / risk → 
 
 不写死本机路径；服务器落地后再定 launchd / Docker。详见 [`operations.md`](operations.md)。
 
-## 9. 模块 11：A股投资池筛选（规划中，未实现）
+## 9. 模块 11：A股投资池筛选（一期已实现）
 
-> **详细设计见 [`astock-design.md`](astock-design.md)（草案，讨论中）。** 本节只留结论，不重复细节。
+> **详细设计见 [`astock-design.md`](astock-design.md)。** 本节只留结论与落位，不重复细节。
 
-### 9.1 定位（2026-11-30 收敛）
+### 9.1 定位
 
 **只做两件事**：
 
-1. 用**财务数据**判断某只 A 股能否进入投资池（财务准入 + 股息率 ≥ 6%）；
+1. 用**财务数据**判断某只 A 股能否进入投资池（财务准入 + 股息率 ≥ 5%）；
 2. **每天定时**拉取股价与财务数据，把池子的**入池 / 出池**变化推送到邮件，本人在管理后台点「已接收」后才停止推送。
 
 **明确不做**：下单（手机手工操作）、仓位与资金分配、公司质地判断（由另一个独立 agent 负责）、
@@ -172,11 +172,34 @@ Bitget ⇄ bitget(自建客户端) ⇄ exchange(网关) → strategy / risk → 
 - 新包 `com.quantification.astock`，独立 HTTP 客户端，**不注入** `ExchangeGateway` / `RiskService`。
 - 独立调度任务；异常只记日志 + 自己的邮件主题（前缀 `[A股]`），**绝不调用 `riskService.halt()`**。
 - 第三方数据源不可用时**只降级为跳过**，不影响主程序与交易链路。
-- 规划表：`astock_dividend`、`astock_financial`、`astock_quote`、`astock_pool_event`、`astock_push_log`
-  （随 `V10` 建，字段见设计文档第 6 章）。
-- **本模块首个写操作**：后台「已接收」确认（现有后台是只读的，需单独设计）。
+- 表：`astock_dividend`、`astock_financial`、`astock_quote`、`astock_pool_event`、`astock_push_log`
+  （随 `V10` 建，见 [`database-tables.md`](database-tables.md) 第 9 节）。
+- **本模块首个写操作**：后台「已接收」确认（`POST /api/admin/astock/ack`）。
+- 后台已按业务拆成三个菜单组：**资金费率套利** / **A股投资池**（投资池与确认、全市场扫描、推送记录）/ **系统**（两模块共用）。
 
-### 9.4 隔离红线（与交易系统同级）
+包结构（`src/main/java/com/quantification/astock/`）：
+
+| 子包 | 内容 |
+| --- | --- |
+| `client` | `AstockEastMoneyClient`：东财 5 个接口 + 节流 + 重试 + 交易日判定 |
+| `entity` / `mapper` | 5 张表对应的实体与 MyBatis Mapper |
+| `rule` | `AstockRuleEngine`（A~E 规则）、`AstockDividendMath`（DPS 口径）、`AstockAdmission` |
+| `service` | 分红/行情/财务采集与落库、`AstockPoolService`（状态机）、`AstockPushService`（邮件）、`AstockMailSender` |
+| `job` | `AstockDailyJob`：每交易日 12:00 的完整流水线（跑在专用单线程里） |
+| `web` | `AstockController`：后台读取 + 「已接收」 |
+
+### 9.4 一期已知限制（写进文档，别当成 bug）
+
+| 限制 | 影响 | 后续 |
+| --- | --- | --- |
+| **质押比例（E4）、立案/公开谴责（E5）没有免费数据源** | 规则引擎标「未核验」，不阻断结论；邮件里由人工核验 | 接公告类数据源后再补 |
+| 特别分红/一次性分红**未剔除**（设计 10.1 第 2 条） | 极端情况下 DPS 被单年特别分红抬高；靠 A3（分红率≤95%）、A6（3 年波动≤30pct）兜底 | 需要更细的分红明细口径 |
+| 银行/公用事业**不特判**（设计 10.2） | 银行可能被 B1（OCF/净利）误杀 | 实测分布后再定 |
+| 每日请求数：稳态 <200 次；**季报季会突发**（候选股补拉财务） | 东财限流风险 | 已有单轮上限 `astock.max-financial-fetch-per-run` 与 300ms 节流 |
+| 除权期用"工作日 ≤3"近似交易日 | 节假日会多冻结一两天（偏保守，不会误报） | 需要精确时接入交易日历 |
+| 没有池子变化的交易日**不发邮件** | 少收噪声邮件（设计 6.3 说"每交易日发一封"，这里刻意收敛） | 想每天收一封就把 `AstockDailyJob` 的跳过分支去掉 |
+
+### 9.5 隔离红线（与交易系统同级）
 
 > A股模块的任何失败**不得**导致：策略熔断、下单被阻塞、定时任务线程池被占满、邮件告警被淹没。
 

@@ -1,0 +1,558 @@
+package com.quantification.astock.client;
+
+import com.quantification.astock.AstockProperties;
+import com.quantification.astock.model.AstockRawRows.BalanceRow;
+import com.quantification.astock.model.AstockRawRows.CashflowRow;
+import com.quantification.astock.model.AstockRawRows.DividendPlan;
+import com.quantification.astock.model.AstockRawRows.IndicatorRow;
+import com.quantification.astock.model.AstockRawRows.QuoteSnapshot;
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.List;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+
+/**
+ * 东方财富免费公开接口的客户端（设计第 9 章）。
+ *
+ * <p><b>为什么是东财</b>：无需注册、无需 key、返回 JSON，Java 直接 HTTP 就能用。
+ * Tushare 财务要 2000 积分、Baostock/AkShare 只有 Python 客户端，都不适合这个纯 Java 项目。
+ *
+ * <p><b>实测确认过的接口</b>（2026-11-30 联网核对过字段名，改之前请再核对一次）：
+ * <ul>
+ *   <li>全市场行情：{@code push2.eastmoney.com/api/qt/clist/get}，
+ *       字段 f2=最新价 f5=成交量 f6=成交额 f12=代码 f14=简称 f20=总市值 f26=上市日期；</li>
+ *   <li>分红明细：{@code datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_SHAREBONUS_DET}，
+ *       字段 PRETAX_BONUS_RMB=每 10 股派息、BONUS_RATIO/IT_RATIO=送转、EX_DIVIDEND_DATE=除权日、
+ *       ASSIGN_PROGRESS=方案进度、REPORT_DATE=报告期；</li>
+ *   <li>主要指标：{@code emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/ZYZBAjaxNew}，
+ *       XSMLL=毛利率、ROEJQ=加权 ROE、NCO_NETPROFIT=经营现金流/净利、ZCFZL=资产负债率、PER_EBIT=每股 EBIT；</li>
+ *   <li>资产负债表：{@code RPT_F10_FINANCE_GBALANCE}，GOODWILL/MONETARYFUNDS/SHORT_LOAN/OPINION_TYPE；</li>
+ *   <li>现金流量表：{@code RPT_DMSK_FN_CASHFLOW}，NETCASH_OPERATE=经营现金流、CONSTRUCT_LONG_ASSET=资本开支；</li>
+ *   <li>交易日判定：{@code push2his.eastmoney.com/api/qt/stock/kline/get} 上证指数最后一根日线的日期。</li>
+ * </ul>
+ *
+ * <p><b>节流与重试</b>：默认 300ms 一次（约 3 次/秒），失败按指数退避重试。
+ * 这里<b>不做缓存</b>：缓存放库里（表就是缓存），进程重启不丢。
+ */
+@Component
+public class AstockEastMoneyClient {
+
+    private static final Logger log = LoggerFactory.getLogger(AstockEastMoneyClient.class);
+
+    /** 行情分页大小：东财单页最多 100 条，5000+ 只约 56 页。 */
+    private static final int QUOTE_PAGE_SIZE = 100;
+
+    /** 分红分页大小（500 条一页，一年全市场约 10 页）。 */
+    private static final int DIVIDEND_PAGE_SIZE = 500;
+
+    /** 沪深 A 股（深主板 + 创业板 + 沪主板 + 科创板），不含 ETF / 北交所。 */
+    private static final String MARKET_FILTER = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23";
+
+    /** 上证指数 secid（1 = 沪市）。 */
+    private static final String SH_INDEX_SECID = "1.000001";
+
+    /** 上市日期格式（yyyyMMdd）。 */
+    private static final DateTimeFormatter COMPACT_DATE_FMT = DateTimeFormatter.ofPattern("yyyyMMdd");
+
+    /** HTTP 客户端（连接超时必须有：对端半开时不能把采集线程永久挂住）。 */
+    private final HttpClient http;
+
+    /** JSON 解析器。 */
+    private final ObjectMapper mapper = new ObjectMapper();
+
+    /** 请求间隔（毫秒）。 */
+    private final long requestIntervalMs;
+
+    /** 重试次数。 */
+    private final int maxRetries;
+
+    /** 上一次请求时间（毫秒），用于节流。 */
+    private long lastRequestAt;
+
+    /**
+     * @param properties       模块参数（取节流间隔与重试次数）
+     * @param connectTimeoutMs 连接超时（毫秒），默认 5000
+     */
+    public AstockEastMoneyClient(AstockProperties properties,
+                                 @Value("${astock.connect-timeout-ms:5000}") int connectTimeoutMs) {
+        this.requestIntervalMs = Math.max(0, properties.requestIntervalMs());
+        this.maxRetries = Math.max(1, properties.maxRetries());
+        this.http = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofMillis(connectTimeoutMs))
+                // 行情接口不支持 HTTP/2，强制 1.1 避免偶发协商问题
+                .version(HttpClient.Version.HTTP_1_1)
+                .build();
+    }
+
+    // ------------------------------------------------------------------
+    // 行情
+    // ------------------------------------------------------------------
+
+    /**
+     * 拉全市场行情（分批翻页）。
+     *
+     * <p>11:30 之后调用，返回的「最新价」就是上午收盘价 —— 设计要求用这个价算股息率，
+     * 因为你要中午看完、下午开盘就能操作。
+     *
+     * @return 全部 A 股行情快照（停牌股 close 可能为空，由调用方过滤）
+     * @throws AstockDataException 任意一页拉取失败
+     */
+    public List<QuoteSnapshot> fetchQuotes() {
+        List<QuoteSnapshot> all = new ArrayList<>();
+        int total = -1;
+        for (int page = 1; page <= 200; page++) {
+            String url = "https://push2.eastmoney.com/api/qt/clist/get"
+                    + "?pn=" + page
+                    + "&pz=" + QUOTE_PAGE_SIZE
+                    + "&po=0&np=1&fltt=2&invt=2&fid=f12"
+                    + "&fs=" + MARKET_FILTER
+                    + "&fields=f2,f5,f6,f12,f14,f20,f26";
+            JsonNode root = getJson(url);
+            JsonNode data = root.path("data");
+            if (data.isMissingNode() || data.isNull()) {
+                break;
+            }
+            if (total < 0) {
+                total = data.path("total").asInt(0);
+            }
+            JsonNode diff = data.path("diff");
+            if (!diff.isArray() || diff.isEmpty()) {
+                break;
+            }
+            for (JsonNode row : diff) {
+                QuoteSnapshot snapshot = toQuote(row);
+                if (snapshot != null) {
+                    all.add(snapshot);
+                }
+            }
+            if (all.size() >= total || diff.size() < QUOTE_PAGE_SIZE) {
+                break;
+            }
+        }
+        if (total >= 0 && all.size() < total) {
+            log.warn("行情分页只取到 {} / {} 只，可能被限流或接口分页变化", all.size(), total);
+        }
+        return all;
+    }
+
+    // ------------------------------------------------------------------
+    // 分红
+    // ------------------------------------------------------------------
+
+    /**
+     * 拉某个会计年度的全市场分红方案（按报告期区间过滤，不是逐只查）。
+     *
+     * <p>设计 9.1 要求「按公告日拉新增，不是逐只查」；这里按<b>报告期年度</b>批量取，
+     * 顺带覆盖中期分红（REPORT_DATE = 06-30 / 09-30 的记录），一次几十页搞定。
+     *
+     * @param reportYear 会计年度，如 2025
+     * @return 该年度的分红方案列表
+     * @throws AstockDataException 拉取失败
+     */
+    public List<DividendPlan> fetchDividendPlans(int reportYear) {
+        String filter = "(REPORT_DATE>='" + reportYear + "-01-01')(REPORT_DATE<='" + reportYear + "-12-31')";
+        List<DividendPlan> all = new ArrayList<>();
+        int pages = 1;
+        for (int page = 1; page <= pages; page++) {
+            String url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+                    + "?reportName=RPT_SHAREBONUS_DET&columns=ALL"
+                    + "&pageNumber=" + page + "&pageSize=" + DIVIDEND_PAGE_SIZE
+                    + "&sortColumns=REPORT_DATE&sortTypes=-1"
+                    + "&filter=" + encode(filter);
+            JsonNode root = getJson(url);
+            JsonNode result = root.path("result");
+            if (result.isMissingNode() || result.isNull()) {
+                break;
+            }
+            pages = Math.max(pages, result.path("pages").asInt(1));
+            JsonNode data = result.path("data");
+            if (!data.isArray()) {
+                break;
+            }
+            for (JsonNode row : data) {
+                DividendPlan plan = toDividend(row);
+                if (plan != null) {
+                    all.add(plan);
+                }
+            }
+            if (data.isEmpty()) {
+                break;
+            }
+        }
+        return all;
+    }
+
+    // ------------------------------------------------------------------
+    // 财务
+    // ------------------------------------------------------------------
+
+    /**
+     * 拉一只股票的全部报告期主要指标（接口一次返回 100+ 期，足够做 5 年趋势）。
+     *
+     * @param stockCode 6 位代码
+     * @return 指标行（按报告期倒序，接口原样）
+     * @throws AstockDataException 拉取失败或返回体异常
+     */
+    public List<IndicatorRow> fetchIndicators(String stockCode) {
+        String url = "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/ZYZBAjaxNew"
+                + "?type=0&code=" + toSecuCode(stockCode);
+        JsonNode root = getJson(url);
+        JsonNode data = root.path("data");
+        List<IndicatorRow> rows = new ArrayList<>();
+        if (!data.isArray()) {
+            return rows;
+        }
+        for (JsonNode row : data) {
+            LocalDate period = readDatetimeDate(row, "REPORT_DATE");
+            if (period == null) {
+                continue;
+            }
+            rows.add(new IndicatorRow(
+                    period,
+                    text(row, "REPORT_TYPE"),
+                    readDatetimeDate(row, "NOTICE_DATE"),
+                    dec(row, "TOTALOPERATEREVE"),
+                    dec(row, "TOTALOPERATEREVETZ"),
+                    dec(row, "PARENTNETPROFIT"),
+                    dec(row, "PARENTNETPROFITTZ"),
+                    dec(row, "KCFJCXSYJLR"),
+                    dec(row, "XSMLL"),
+                    dec(row, "ROEJQ"),
+                    dec(row, "NCO_NETPROFIT"),
+                    dec(row, "ZCFZL"),
+                    dec(row, "PER_EBIT")));
+        }
+        return rows;
+    }
+
+    /**
+     * 拉一只股票的资产负债表（全部报告期）。
+     *
+     * @param stockCode 6 位代码
+     * @return 资产负债要点
+     * @throws AstockDataException 拉取失败
+     */
+    public List<BalanceRow> fetchBalanceSheets(String stockCode) {
+        List<BalanceRow> rows = new ArrayList<>();
+        String filter = "(SECUCODE=\"" + secuCodeWithMarket(stockCode) + "\")";
+        String url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+                + "?reportName=RPT_F10_FINANCE_GBALANCE&columns=ALL"
+                + "&pageNumber=1&pageSize=200&sortColumns=REPORT_DATE&sortTypes=-1"
+                + "&filter=" + encode(filter);
+        JsonNode root = getJson(url);
+        JsonNode data = root.path("result").path("data");
+        if (!data.isArray()) {
+            return rows;
+        }
+        for (JsonNode row : data) {
+            LocalDate period = readDatetimeDate(row, "REPORT_DATE");
+            if (period == null) {
+                continue;
+            }
+            rows.add(new BalanceRow(
+                    period,
+                    dec(row, "MONETARYFUNDS"),
+                    dec(row, "ACCOUNTS_RECE"),
+                    dec(row, "ACCOUNTS_RECE_YOY"),
+                    dec(row, "INVENTORY"),
+                    dec(row, "INVENTORY_YOY"),
+                    dec(row, "GOODWILL"),
+                    dec(row, "TOTAL_ASSETS"),
+                    dec(row, "TOTAL_LIABILITIES"),
+                    dec(row, "TOTAL_PARENT_EQUITY"),
+                    dec(row, "SHARE_CAPITAL"),
+                    dec(row, "UNASSIGN_RPOFIT"),
+                    interestBearingDebt(row),
+                    text(row, "OPINION_TYPE")));
+        }
+        return rows;
+    }
+
+    /**
+     * 拉一只股票的现金流量表（全部报告期）。
+     *
+     * @param stockCode 6 位代码
+     * @return 现金流要点
+     * @throws AstockDataException 拉取失败
+     */
+    public List<CashflowRow> fetchCashflows(String stockCode) {
+        List<CashflowRow> rows = new ArrayList<>();
+        String filter = "(SECURITY_CODE=\"" + stockCode + "\")";
+        String url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+                + "?reportName=RPT_DMSK_FN_CASHFLOW&columns=ALL"
+                + "&pageNumber=1&pageSize=200&sortColumns=REPORT_DATE&sortTypes=-1"
+                + "&filter=" + encode(filter);
+        JsonNode root = getJson(url);
+        JsonNode data = root.path("result").path("data");
+        if (!data.isArray()) {
+            return rows;
+        }
+        for (JsonNode row : data) {
+            LocalDate period = readDatetimeDate(row, "REPORT_DATE");
+            if (period == null) {
+                continue;
+            }
+            rows.add(new CashflowRow(period, dec(row, "NETCASH_OPERATE"), dec(row, "CONSTRUCT_LONG_ASSET")));
+        }
+        return rows;
+    }
+
+    // ------------------------------------------------------------------
+    // 交易日
+    // ------------------------------------------------------------------
+
+    /**
+     * 取上证指数最近一根日线的日期，用来判断"今天是不是交易日"。
+     *
+     * <p>为什么不用工作日判断：节假日（春节、国庆）调休很复杂，硬编码日历迟早过期。
+     * 指数有当天日线 = 今天开过市，这是最省事也最准的判据。
+     *
+     * @return 最近交易日；取不到返回 null
+     */
+    public LocalDate fetchLatestIndexTradeDate() {
+        String url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+                + "?secid=" + SH_INDEX_SECID + "&klt=101&fqt=0&lmt=1&end=20500101"
+                + "&fields1=f1,f2,f3&fields2=f51,f53";
+        JsonNode root = getJson(url);
+        JsonNode klines = root.path("data").path("klines");
+        if (!klines.isArray() || klines.isEmpty()) {
+            return null;
+        }
+        String last = klines.get(klines.size() - 1).asText("");
+        int comma = last.indexOf(',');
+        String dateText = comma > 0 ? last.substring(0, comma) : last;
+        try {
+            return LocalDate.parse(dateText);
+        } catch (RuntimeException e) {
+            log.warn("解析指数日线日期失败：{}", last);
+            return null;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 内部：HTTP
+    // ------------------------------------------------------------------
+
+    /** 发送 GET 并解析 JSON，带节流与退避重试。 */
+    private JsonNode getJson(String url) {
+        URI uri = URI.create(url);
+        AstockDataException last = null;
+        for (int attempt = 1; attempt <= maxRetries; attempt++) {
+            try {
+                throttle();
+                HttpRequest request = HttpRequest.newBuilder(uri)
+                        .timeout(Duration.ofSeconds(20))
+                        .header("User-Agent", "Mozilla/5.0 (compatible; quantification-astock/1.0)")
+                        .header("Referer", "https://quote.eastmoney.com/")
+                        .GET()
+                        .build();
+                HttpResponse<String> response =
+                        http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (response.statusCode() != 200) {
+                    throw new AstockDataException("HTTP " + response.statusCode() + "：" + shortUrl(url));
+                }
+                String body = response.body();
+                if (body == null || body.isBlank()) {
+                    throw new AstockDataException("空响应：" + shortUrl(url));
+                }
+                try {
+                    JsonNode node = mapper.readTree(body);
+                    if (node == null) {
+                        throw new AstockDataException("响应不是合法 JSON：" + shortUrl(url));
+                    }
+                    return node;
+                } catch (RuntimeException e) {
+                    // Jackson 3 的 JacksonException 是非受检异常，统一收成 AstockDataException
+                    throw new AstockDataException("解析 JSON 失败：" + e.getMessage(), e);
+                }
+            } catch (AstockDataException e) {
+                last = e;
+            } catch (IOException e) {
+                last = new AstockDataException("网络异常：" + e.getMessage() + "（" + shortUrl(url) + "）", e);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AstockDataException("采集线程被中断", e);
+            }
+            if (attempt < maxRetries) {
+                sleepQuietly(300L * attempt);
+            }
+        }
+        throw last == null ? new AstockDataException("未知失败：" + shortUrl(url)) : last;
+    }
+
+    /** 节流：保证两次请求之间至少 requestIntervalMs 毫秒。 */
+    private synchronized void throttle() {
+        long wait = lastRequestAt + requestIntervalMs - System.currentTimeMillis();
+        if (wait > 0) {
+            sleepQuietly(wait);
+        }
+        lastRequestAt = System.currentTimeMillis();
+    }
+
+    /** 睡眠（中断时恢复中断位并抛出）。 */
+    private static void sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** 截断 URL 只保留接口名，避免日志里出现超长查询串。 */
+    private static String shortUrl(String url) {
+        int q = url.indexOf('?');
+        return q > 0 ? url.substring(0, q) : url;
+    }
+
+    /** URL 编码（filter 参数里有引号、等号、括号）。 */
+    private static String encode(String value) {
+        return URLEncoder.encode(value, StandardCharsets.UTF_8);
+    }
+
+    // ------------------------------------------------------------------
+    // 内部：解析
+    // ------------------------------------------------------------------
+
+    /** 行情行 → DTO；代码或价格缺失时返回 null。 */
+    private static QuoteSnapshot toQuote(JsonNode row) {
+        String code = text(row, "f12");
+        if (code == null || code.isBlank()) {
+            return null;
+        }
+        return new QuoteSnapshot(code, text(row, "f14"), dec(row, "f2"), dec(row, "f5"), dec(row, "f6"),
+                dec(row, "f20"), readCompactDate(row, "f26"));
+    }
+
+    /** 分红行 → DTO；报告期缺失时返回 null。 */
+    private static DividendPlan toDividend(JsonNode row) {
+        String code = text(row, "SECURITY_CODE");
+        LocalDate period = readDatetimeDate(row, "REPORT_DATE");
+        if (code == null || period == null) {
+            return null;
+        }
+        return new DividendPlan(
+                code,
+                text(row, "SECURITY_NAME_ABBR"),
+                period,
+                dec(row, "PRETAX_BONUS_RMB"),
+                nz(dec(row, "BONUS_RATIO")).add(nz(dec(row, "IT_RATIO"))),
+                dec(row, "BASIC_EPS"),
+                text(row, "ASSIGN_PROGRESS"),
+                readDatetimeDate(row, "PLAN_NOTICE_DATE"),
+                readDatetimeDate(row, "EX_DIVIDEND_DATE"),
+                readDatetimeDate(row, "PAY_CASH_DATE"));
+    }
+
+    /**
+     * 有息负债 = 短期借款 + 长期借款 + 应付债券 + 一年内到期非流动负债
+     * + 短期应付债券 + 短期融资券 + 租赁负债。
+     *
+     * <p>口径说明：这些都是要付利息的刚性负债；应付账款、合同负债不算（无息）。
+     *
+     * <p><b>null 当 0</b>：东财对"没有这一项"的科目返回 null（不是 0）。凌霄这类
+     * 一分钱借款都没有的公司，7 个科目全是 null —— 如果当成"数据缺失"，
+     * 所有无负债的优质公司都会被 C1/C2 误杀。所以这里一律按 0 累加。
+     */
+    private static BigDecimal interestBearingDebt(JsonNode row) {
+        BigDecimal sum = BigDecimal.ZERO;
+        for (String field : new String[]{"SHORT_LOAN", "LONG_LOAN", "BOND_PAYABLE", "NONCURRENT_LIAB_1YEAR",
+                "SHORT_BOND_PAYABLE", "SHORT_FIN_PAYABLE", "LEASE_LIAB"}) {
+            sum = sum.add(nz(dec(row, field)));
+        }
+        return sum;
+    }
+
+    /** 取小数；"-"、空、非数字都返回 null（停牌股的价格就是 "-"）。 */
+    private static BigDecimal dec(JsonNode row, String field) {
+        JsonNode node = row.path(field);
+        if (node.isMissingNode() || node.isNull()) {
+            return null;
+        }
+        if (node.isNumber()) {
+            return node.decimalValue();
+        }
+        String value = node.asText("").trim();
+        if (value.isEmpty() || "-".equals(value) || "--".equals(value)) {
+            return null;
+        }
+        try {
+            return new BigDecimal(value);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /** 取文本；空返回 null。 */
+    private static String text(JsonNode row, String field) {
+        JsonNode node = row.path(field);
+        if (node.isMissingNode() || node.isNull()) {
+            return null;
+        }
+        String value = node.asText("").trim();
+        return value.isEmpty() ? null : value;
+    }
+
+    /** 读 "yyyy-MM-dd HH:mm:ss" 形式的日期。 */
+    private static LocalDate readDatetimeDate(JsonNode row, String field) {
+        String value = text(row, field);
+        if (value == null || value.length() < 10) {
+            return null;
+        }
+        try {
+            return LocalDate.parse(value.substring(0, 10));
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** 读 "yyyyMMdd" 形式的日期（f26 上市日期）。 */
+    private static LocalDate readCompactDate(JsonNode row, String field) {
+        String value = text(row, field);
+        if (value == null || value.length() < 8) {
+            return null;
+        }
+        try {
+            return LocalDate.parse(value.substring(0, 8), COMPACT_DATE_FMT);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** null 安全。 */
+    private static BigDecimal nz(BigDecimal value) {
+        return value == null ? BigDecimal.ZERO : value;
+    }
+
+    /**
+     * 6 位代码 → 东财 F10 接口的 code 参数（如 002884 → SZ002884）。
+     *
+     * <p>规则：6 开头是沪市（含 688 科创板），其余（0/3）是深市。
+     */
+    private static String toSecuCode(String stockCode) {
+        return (stockCode.startsWith("6") ? "SH" : "SZ") + stockCode;
+    }
+
+    /**
+     * 6 位代码 → 东财 SECUCODE（如 002884 → 002884.SZ、600036 → 600036.SH）。
+     *
+     * <p>datacenter 系列接口（资产负债表等）用它做过滤条件，格式与 F10 系列不同，别混用。
+     */
+    private static String secuCodeWithMarket(String stockCode) {
+        return stockCode + (stockCode.startsWith("6") ? ".SH" : ".SZ");
+    }
+}

@@ -1,0 +1,261 @@
+package com.quantification.astock.rule;
+
+import com.quantification.astock.entity.AstockDividend;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+/**
+ * 分红口径的纯计算工具（无 IO、无数据库，方便单测）。
+ *
+ * <p>这里只做三件事，对应设计第 2.1 节与 10.1 节的约定：
+ * <ul>
+ *   <li><b>按会计年度累加</b>：中期 + 年度分红合并成一个年度 DPS，不做 TTM；</li>
+ *   <li><b>LF 口径取 DPS</b>：取「最近一个完整会计年度、已实施」的现金分红，
+ *       避免除权日分子仍含刚派完的钱、分母已下调导致的假入池；</li>
+ *   <li><b>送转折算</b>：按 1 元面值把每 10 股送转折算成价值，算出现金分红占比，
+ *       用来排除"靠高送转充数"的公司（A4）。</li>
+ * </ul>
+ *
+ * <p>全部为<b>百分数</b>口径：{@code 78.6} 表示 78.6%。
+ */
+public final class AstockDividendMath {
+
+    /** 送转股按面值折算（A 股面值 1 元/股）。 */
+    private static final BigDecimal PAR_VALUE = BigDecimal.ONE;
+
+    private AstockDividendMath() {
+    }
+
+    /**
+     * 一个会计年度的分红汇总。
+     *
+     * @param year            会计年度
+     * @param dps             该年度<b>已实施</b>的每股现金分红合计（元/股，中期+年度累加）
+     * @param dpsAll          该年度全部方案（含未实施预案）的每股现金分红合计
+     * @param bonusPer10      该年度每 10 股送转股数合计
+     * @param eps             该年度基本每股收益（元/股），取年报方案里的值
+     * @param payoutPct       分红率（%）；EPS ≤ 0 或缺失时为 null
+     * @param cashSharePct    现金分红占利润分配比例（%）
+     * @param implemented     是否有<b>已实施</b>的年报方案（LF 口径必须要求这一条）
+     * @param hasAnnual       该年度是否已有年报方案（含未实施），用于"分红下调"判断
+     */
+    public record YearDividend(int year,
+                               BigDecimal dps,
+                               BigDecimal dpsAll,
+                               BigDecimal bonusPer10,
+                               BigDecimal eps,
+                               BigDecimal payoutPct,
+                               BigDecimal cashSharePct,
+                               boolean implemented,
+                               boolean hasAnnual) {
+    }
+
+    /**
+     * 把分红记录按会计年度汇总。
+     *
+     * @param rows 某只股票的全部分红记录（任意顺序）
+     * @return 年度 → 汇总（年度升序无保证；取值时按年份自己找）
+     */
+    public static Map<Integer, YearDividend> byYear(List<AstockDividend> rows) {
+        Map<Integer, BigDecimal> dpsImplemented = new HashMap<>();
+        Map<Integer, BigDecimal> dpsAll = new HashMap<>();
+        Map<Integer, BigDecimal> bonus = new HashMap<>();
+        Map<Integer, BigDecimal> epsByYear = new HashMap<>();
+        Map<Integer, Boolean> annualImplemented = new HashMap<>();
+        Set<Integer> annualYears = new HashSet<>();
+
+        for (AstockDividend row : rows) {
+            if (row.getReportYear() == null) {
+                continue;
+            }
+            int year = row.getReportYear();
+            BigDecimal dps = nz(row.getDpsCash());
+            boolean implemented = isImplemented(row);
+            boolean annual = "ANNUAL".equals(row.getPlanType());
+
+            dpsAll.merge(year, dps, BigDecimal::add);
+            if (implemented) {
+                dpsImplemented.merge(year, dps, BigDecimal::add);
+                bonus.merge(year, nz(row.getBonusShare10()), BigDecimal::add);
+            }
+            if (annual) {
+                annualYears.add(year);
+                if (row.getEps() != null) {
+                    epsByYear.put(year, row.getEps());
+                }
+                annualImplemented.put(year, implemented);
+            }
+        }
+
+        Map<Integer, YearDividend> result = new HashMap<>();
+        for (Integer year : dpsAll.keySet()) {
+            BigDecimal dps = dpsImplemented.getOrDefault(year, BigDecimal.ZERO);
+            BigDecimal bonus10 = bonus.getOrDefault(year, BigDecimal.ZERO);
+            BigDecimal eps = epsByYear.get(year);
+            BigDecimal payout = null;
+            if (eps != null && eps.signum() > 0) {
+                payout = dps.multiply(BigDecimal.valueOf(100)).divide(eps, 2, RoundingMode.HALF_UP);
+            }
+            BigDecimal cashShare = null;
+            BigDecimal bonusValue = bonus10.multiply(PAR_VALUE).divide(BigDecimal.TEN, 6, RoundingMode.HALF_UP);
+            BigDecimal total = dps.add(bonusValue);
+            if (total.signum() > 0) {
+                cashShare = dps.multiply(BigDecimal.valueOf(100)).divide(total, 2, RoundingMode.HALF_UP);
+            }
+            result.put(year, new YearDividend(year, dps, dpsAll.getOrDefault(year, dps), bonus10, eps,
+                    payout, cashShare, Boolean.TRUE.equals(annualImplemented.get(year)),
+                    annualYears.contains(year)));
+        }
+        return result;
+    }
+
+    /**
+     * LF 口径 DPS：最近一个<b>完整会计年度、已实施</b>的现金分红（设计 2.1）。
+     *
+     * @param byYear 年度汇总
+     * @param asOfYear 当前会计年度（例如 2026 年运行时传 2026）
+     * @return DPS；找不到已实施的年报方案时返回空
+     */
+    public static Optional<YearDividend> latestFullYear(Map<Integer, YearDividend> byYear, int asOfYear) {
+        return byYear.entrySet().stream()
+                .filter(e -> e.getKey() < asOfYear)
+                .filter(e -> e.getValue().implemented())
+                .map(Map.Entry::getValue)
+                .max(java.util.Comparator.comparingInt(YearDividend::year));
+    }
+
+    /**
+     * 近 {@code years} 个完整年度的 DPS 变化（%）。
+     *
+     * <p>A2 用 DPS 而不是分红总额：总额会被股本扩张（送转、增发）虚增，DPS 才是你实际拿到手的。
+     *
+     * @param byYear    年度汇总
+     * @param asOfYear  当前会计年度
+     * @param years     回看年数（3）
+     * @return 变化百分比（(末年 − 首年) / 首年 × 100）；数据不足或首年为 0 时返回空
+     */
+    public static Optional<BigDecimal> dpsChangePct(Map<Integer, YearDividend> byYear, int asOfYear, int years) {
+        List<YearDividend> window = implementedWindow(byYear, asOfYear, years);
+        if (window.size() < years) {
+            return Optional.empty();
+        }
+        BigDecimal first = window.get(0).dps();
+        BigDecimal last = window.get(window.size() - 1).dps();
+        if (first.signum() <= 0) {
+            return Optional.empty();
+        }
+        return Optional.of(last.subtract(first)
+                .multiply(BigDecimal.valueOf(100))
+                .divide(first, 2, RoundingMode.HALF_UP));
+    }
+
+    /**
+     * 连续现金分红年数：从最近一个已实施年报的年度往回数，遇到"没有现金分红"或
+     * "该年度净利润为负"就中断（亏损年份仍分红 → 不计入连续年数，按设计 10.1 建议排除）。
+     *
+     * @param byYear     年度汇总
+     * @param asOfYear   当前会计年度
+     * @param lossYears  亏损年份集合（净利润 ≤ 0 的会计年度）
+     * @return 连续现金分红年数
+     */
+    public static int consecutiveCashYears(Map<Integer, YearDividend> byYear, int asOfYear,
+                                           java.util.Set<Integer> lossYears) {
+        int latest = byYear.keySet().stream()
+                .filter(y -> y < asOfYear)
+                .filter(y -> byYear.get(y).implemented() && byYear.get(y).dps().signum() > 0)
+                .max(Integer::compareTo)
+                .orElse(-1);
+        if (latest < 0) {
+            return 0;
+        }
+        int count = 0;
+        for (int year = latest; year > latest - 20; year--) {
+            YearDividend row = byYear.get(year);
+            if (row == null || !row.implemented() || row.dps().signum() <= 0 || lossYears.contains(year)) {
+                break;
+            }
+            count++;
+        }
+        return count;
+    }
+
+    /**
+     * 分红下调/取消的提示（出池原因 DIVIDEND 用，设计 6.2 里"最严重"的那类）。
+     *
+     * <p><b>只看年报方案</b>：中期分红单独看金额小，直接跟上年全年 DPS 比会误判成"下调"。
+     * 判据是「该会计年度全部方案（中期+年度）的现金分红合计」与当前 LF DPS 相比，
+     * 低 5% 以上才算下调；合计为 0 算取消（含"改为纯送转"）。
+     *
+     * @param byYear   年度汇总
+     * @param lfDps    当前用于算股息率的 LF DPS（元/股）
+     * @param asOfYear 当前会计年度
+     * @return 人读说明；没有下调时返回空
+     */
+    public static Optional<String> downgradeDetail(Map<Integer, YearDividend> byYear, BigDecimal lfDps,
+                                                   int asOfYear) {
+        if (lfDps == null || lfDps.signum() <= 0) {
+            return Optional.empty();
+        }
+        BigDecimal threshold = lfDps.multiply(new BigDecimal("0.95"));
+        for (int year = asOfYear; year <= asOfYear + 1; year++) {
+            YearDividend row = byYear.get(year);
+            if (row == null || !row.hasAnnual()) {
+                // 只有中期方案 → 还看不出全年分红是不是下调了，别误报
+                continue;
+            }
+            BigDecimal total = row.dpsAll();
+            if (total.compareTo(threshold) < 0) {
+                if (total.signum() == 0) {
+                    return Optional.of("分红取消（或改为纯送转）：本年度现金分红 0 元，原 "
+                            + plain(lfDps) + " 元");
+                }
+                return Optional.of("分红方案下调：" + plain(lfDps) + " → " + plain(total) + " 元（"
+                        + year + " 年度）");
+            }
+        }
+        return Optional.empty();
+    }
+
+    /** 去掉多余的小数 0，便于人读。 */
+    private static String plain(BigDecimal value) {
+        return value.stripTrailingZeros().toPlainString();
+    }
+
+    /** 取最近 {@code years} 个"已实施年报"年度，按年份升序。 */
+    private static List<YearDividend> implementedWindow(Map<Integer, YearDividend> byYear, int asOfYear, int years) {
+        List<YearDividend> implemented = byYear.entrySet().stream()
+                .filter(e -> e.getKey() < asOfYear)
+                .filter(e -> e.getValue().implemented())
+                .map(Map.Entry::getValue)
+                .sorted(java.util.Comparator.comparingInt(YearDividend::year))
+                .collect(java.util.stream.Collectors.toCollection(java.util.ArrayList::new));
+        if (implemented.size() <= years) {
+            return implemented;
+        }
+        return implemented.subList(implemented.size() - years, implemented.size());
+    }
+
+    /**
+     * 方案是否已实施：东财的 ASSIGN_PROGRESS 为「实施分配」，或有确定的除权日/派息日。
+     *
+     * <p>不能只看除权日：预案阶段也可能有"预计除权日"。所以优先认进度文本。
+     */
+    private static boolean isImplemented(AstockDividend row) {
+        String status = row.getPlanStatus();
+        if (status != null && status.contains("实施")) {
+            return true;
+        }
+        return row.getImplementedAt() != null;
+    }
+
+    /** null 安全。 */
+    private static BigDecimal nz(BigDecimal value) {
+        return value == null ? BigDecimal.ZERO : value;
+    }
+}

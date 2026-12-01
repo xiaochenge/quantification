@@ -235,6 +235,54 @@ alert:
     min-settlements: 3           # 至少要有几个结算点才判断（防数据太少误报）
     max-data-age-hours: 12       # 最后一笔结算点超过这么久没更新就视为采集断档、不判断
 
+# ============================================================
+# A股投资池（模块 11，与交易系统零耦合）
+#
+# 设计见 docs/astock-design.md。两个铁律：
+#   * 这里跑什么、失败什么，都绝不能影响交易主程序（不调 riskService，不占调度线程池）；
+#   * 数据源是东财免费公开接口，不可用时只降级为"跳过"，不重试到天亮。
+#
+# 比率类参数都是**百分数**（5.0 表示 5.0%），与库表字段口径一致。
+# ============================================================
+astock:
+  enabled: true                     # 总开关：false = 定时任务直接跳过
+  dry-run: false                    # true = 只算不发信（首次上线先观察一轮）
+  cron: "0 0 12 * * MON-FRI"        # 每交易日 12:00（用上午 11:30 收盘价）
+  price-time: "11:30"               # 价格基准时点
+  push-time: "12:00"                # 推送时点（幂等键的一部分）
+  entry-yield: 5.0                  # 入池股息率门槛（%）
+  exit-yield: 4.7                   # 出池门槛（%）：比入池低，形成滞回，防边界天天进出
+  mail-top-n: 30                    # 邮件正文最多列多少只，其余写"另有 N 只，见后台"
+  request-interval-ms: 300          # 东财请求间隔（毫秒，约 3 次/秒），必须节流
+  max-retries: 3                    # 单次请求失败重试次数
+  max-financial-fetch-per-run: 400  # 单轮最多补拉多少只股票的财务（冷启动保护）
+  connect-timeout-ms: 5000          # HTTP 连接超时（毫秒）；没有超时会把采集线程挂死
+  # 财务准入阈值（设计第 4 章 A~E 组，以凌霄泵业 002884 标定）
+  rules:
+    dividend-streak-years: 5        # A1 连续现金分红年数下限
+    dps-change-min: -5              # A2 近 3 年 DPS 变化下限（%）
+    payout-min: 40                  # A3 分红率下限（%）
+    payout-max: 95                  # A3 分红率上限（%）；>100% 直接排除
+    cash-share-min: 80              # A4 现金分红占利润分配比例下限（%）
+    dividend-to-fcf-max: 1.0        # A5 分红 / 自由现金流上限（倍数）
+    payout-change-max: 30           # A6 分红率 3 年变化幅度上限（百分点）
+    ocf-to-np-5y-min: 0.9           # B1 近 5 年累计 OCF/净利润下限
+    deducted-ratio-min: 85          # B2 扣非净利润占比下限（%）
+    receivables-gap-max: 10         # B3 应收账款增速 − 营收增速上限（百分点）
+    inventory-gap-max: 10           # B4 存货增速 − 营收增速上限（百分点）
+    goodwill-ratio-max: 10          # B5 商誉 / 净资产上限（%）
+    debt-to-ebitda-max: 1.5         # C1 有息负债 / EBITDA 上限
+    debt-ratio-max: 50              # C3 资产负债率上限（%）
+    listed-years-min: 5             # E3 上市年数下限
+    gross-margin-decline-max: 5     # D1 近 3 年毛利率累计下滑上限（百分点）
+    gross-margin-decline-years: 3   # D1 回看年数
+    profit-yoy-fail: -15            # D2 净利润同比失效线（%）
+    profit-yoy-fail-periods: 2      # D2 连续几期才判失效
+    ocf-to-np-fail: 0.8             # D3 OCF/净利润失效线
+    ocf-to-np-fail-periods: 2       # D3 连续几期才判失效
+    roe-trend-min: 10               # D4 ROE 趋势下限（%）
+    roe-trend-years: 3              # D4 回看年数
+
 ---
 # ===== 本地开发环境：连测试库 =====
 spring:

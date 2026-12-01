@@ -3,7 +3,7 @@
 > **新会话先读这一份，再按 [docs/README.md](docs/README.md) 的索引深入。**
 > 本文只放"必须记住的东西"和"去哪找细节"，不再重复架构与策略细节。
 >
-> 最后核对：2026-11-29（对应代码 HEAD `f4ca3a0`）
+> 最后核对：2026-11-30（A股投资池一期落地；上一版对应代码 HEAD `f4ca3a0`）
 
 ## 0. 三十秒速览
 
@@ -14,7 +14,7 @@
 | 做到哪了 | 一期（数据/策略/执行/风控/对账/mock/后台）全部落地；模块 8 完整盈亏核算只做了最小版 |
 | 现在在跑什么 | **自建 mock**（`simulation.enabled=true`），初始 3 万 USDT，launchd 托管，计划跑 ≥3 个月 |
 | 用什么模式 | 只用 `MOCK`。**官方模拟盘（DEMO）已弃用**，实盘未启用 |
-| 下一步做什么 | ① 只调权重不换腿的再平衡 ② 模块 8 完整核算 ③ maker 改造 ④ 实盘落库前置 ⑤ A股监控模块 |
+| 下一步做什么 | ① 只调权重不换腿的再平衡 ② 模块 8 完整核算 ③ maker 改造 ④ 实盘落库前置 ⑤ ~~A股监控~~（一期已落地，剩后台页与 E4/E5 数据源） |
 
 ## 1. 文档索引（按需深入）
 
@@ -25,7 +25,7 @@
 | [docs/database-tables.md](docs/database-tables.md) | 18 张表的作用 / 读写方 / 关键字段 / 数据流 |
 | [docs/operations.md](docs/operations.md) | 打包启动、launchd、后台、日常巡检、排错清单 |
 | [docs/roadmap.md](docs/roadmap.md) | 待办优先级、maker 改造 4 阶段、验收标准、明确不做的事 |
-| [docs/astock-design.md](docs/astock-design.md) | **A股投资池模块设计（草案，讨论中）**：定位、入池规则、推送状态机、表草案、待定项 |
+| [docs/astock-design.md](docs/astock-design.md) | **A股投资池模块设计（v0.2，一期已实现）**：定位、入池规则、推送状态机、表结构、数据源、**第 13 章落地差异** |
 | [docs/api-endpoints.md](docs/api-endpoints.md) | Bitget UTA 接口速查 |
 | [docs/README.md](docs/README.md) | 文档地图与维护规则 |
 
@@ -102,7 +102,7 @@ com.quantification
 ├── entity           实体（与表一一对应）
 ├── bitget           交易所底层客户端
 ├── exchange         交易所网关层（模式隔离）
-└── astock           A股情报监控（规划中，与交易系统零耦合）
+└── astock           A股投资池（一期已实现，与交易系统零耦合）
 ```
 
 类职责单一：客户端只调接口，service 只放业务逻辑，mapper 只写 SQL。新代码归位，不要随手塞进已有包。

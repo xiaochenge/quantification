@@ -26,6 +26,102 @@ const app = createApp({
     const hostHistory = ref([]);
     const tradeTab = ref('fills');
 
+    // ============ A股投资池（模块 11，与交易系统零耦合）============
+    // 事件是"只追加"的：列表里既可能有未确认（每天推）的，也可能有已确认（静默）的。
+    // 「已接收」只对当前这一次状态有效，状态一变会生成新事件、重新每天推。
+    const astockEvents = ref([]);
+    const astockPool = ref([]);
+    const astockTab = ref('unconfirmed');
+    const astockLoading = ref(false);
+    const astockScan = ref(null);
+    const astockScanMinYield = ref(4.7);
+    const astockScanLoading = ref(false);
+    const astockPushLog = ref([]);
+    const astockPushDate = ref('');
+
+    async function loadAstock() {
+      try {
+        const [ev, pool] = await Promise.all([
+          api.get('/api/admin/astock/events?limit=200'),
+          api.get('/api/admin/astock/pool'),
+        ]);
+        astockEvents.value = ev.data;
+        astockPool.value = pool.data;
+      } catch (e) {
+        console.error('A股数据刷新失败', e);
+      }
+    }
+
+    // 未确认事件 = 每天出现在邮件里的那些（后端已把分红/财务类置顶）
+    function astockUnconfirmed() {
+      return astockEvents.value.filter(r => !r.confirmed);
+    }
+
+    async function ackEvents(ids) {
+      if (!ids || !ids.length) return;
+      astockLoading.value = true;
+      try {
+        await api.post('/api/admin/astock/ack', { ids });
+        await loadAstock();
+      } catch (e) {
+        console.error('确认失败', e);
+      } finally {
+        astockLoading.value = false;
+      }
+    }
+
+    function ackAllUnconfirmed() {
+      ackEvents(astockUnconfirmed().map(r => r.id));
+    }
+
+    // 事件的一句话说明：必须一眼看出"是涨了不划算"还是"公司变坏了"
+    function astockReason(row) {
+      if (row.eventType === 'ENTER') return '入池：' + (row.reasonDetail || '财务通过且股息率达标');
+      if (row.reasonType === 'DIVIDEND') return '分红变化：' + (row.reasonDetail || '');
+      if (row.reasonType === 'FINANCIAL') return '财务失效 ' + (row.reasonCode || '') + '：' + (row.reasonDetail || '');
+      return '股息率跌破：' + (row.reasonDetail || '');
+    }
+
+    function astockTagType(row) {
+      if (row.reasonType === 'DIVIDEND') return 'danger';
+      if (row.reasonType === 'FINANCIAL') return 'warning';
+      if (row.eventType === 'ENTER') return 'success';
+      return 'info';
+    }
+
+    function astockEventText(row) {
+      return row.eventType === 'ENTER' ? '入池' : '出池';
+    }
+
+    // 全市场扫描：行情层是全量的（5000+ 只都算过股息率），财务层只对候选算过
+    async function loadScan(minYield) {
+      if (minYield != null) astockScanMinYield.value = minYield;
+      astockScanLoading.value = true;
+      try {
+        const res = await api.get('/api/admin/astock/scan', {
+          params: { 'min-yield': astockScanMinYield.value, limit: 300 },
+        });
+        astockScan.value = res.data;
+      } catch (e) {
+        console.error('全市场扫描失败', e);
+      } finally {
+        astockScanLoading.value = false;
+      }
+    }
+
+    // 推送记录：核对"那天推了什么、发成功没有"（批次标记行 eventId=0）
+    async function loadPushLog(date) {
+      if (date !== undefined) astockPushDate.value = date;
+      try {
+        const res = await api.get('/api/admin/astock/push-log', {
+          params: astockPushDate.value ? { date: astockPushDate.value } : {},
+        });
+        astockPushLog.value = res.data;
+      } catch (e) {
+        console.error('推送记录加载失败', e);
+      }
+    }
+
     // 候选池单币费率曲线弹窗
     const frDialog = ref(false);
     const frSymbol = ref('');
@@ -213,11 +309,15 @@ const app = createApp({
 
     let lightTimer = null;
     let heavyTimer = null;
+    let astockTimer = null;
     onMounted(() => {
       loadLight();
       loadHeavy();
+      loadAstock();
       lightTimer = setInterval(loadLight, 10000);
       heavyTimer = setInterval(loadHeavy, 30000);
+      // A股数据一天才变一次，1 分钟刷一次足够
+      astockTimer = setInterval(loadAstock, 60000);
       window.addEventListener('resize', () => {
         if (equityChart) equityChart.resize();
         if (frChart) frChart.resize();
@@ -228,16 +328,24 @@ const app = createApp({
     watch(active, (v) => {
       if (v === 'curve') nextTick(renderEquity);
       if (v === 'host') nextTick(renderHost);
+      if (v === 'astock') loadAstock();
+      if (v === 'astock-scan') loadScan();
+      if (v === 'astock-push') loadPushLog('');
     });
     onBeforeUnmount(() => {
       clearInterval(lightTimer);
       clearInterval(heavyTimer);
+      clearInterval(astockTimer);
     });
 
     return {
       active, loading, overview, positions, candidates, orders, fills, fundingIncome,
       events, params, curve, pnl, host, hostHistory, frDialog, frSymbol, frHistory, tradeTab,
       pct, money, num, gb, memPct, diskPct, showFundingRate, levelTag, statusText, statusType,
+      astockEvents, astockPool, astockTab, astockLoading, astockUnconfirmed,
+      ackEvents, ackAllUnconfirmed, astockReason, astockTagType, astockEventText,
+      astockScan, astockScanMinYield, astockScanLoading, astockPushLog, astockPushDate,
+      loadScan, loadPushLog,
     };
   },
 
@@ -246,15 +354,31 @@ const app = createApp({
     <aside class="sidebar">
       <div class="logo">quantification</div>
       <el-menu :default-active="active" @select="(k) => active = k" background-color="#1f2d3d"
-               text-color="#cfd8e3" active-text-color="#409eff">
-        <el-menu-item index="overview">总览</el-menu-item>
-        <el-menu-item index="positions">持仓</el-menu-item>
-        <el-menu-item index="candidates">候选池</el-menu-item>
-        <el-menu-item index="trades">成交与订单</el-menu-item>
-        <el-menu-item index="curve">收益曲线</el-menu-item>
-        <el-menu-item index="host">机器监控</el-menu-item>
-        <el-menu-item index="events">异常与告警</el-menu-item>
-        <el-menu-item index="params">当前参数</el-menu-item>
+               text-color="#cfd8e3" active-text-color="#409eff"
+               :default-openeds="['m-funding', 'm-astock', 'm-system']">
+
+        <el-sub-menu index="m-funding">
+          <template #title><span>资金费率套利</span></template>
+          <el-menu-item index="overview">总览</el-menu-item>
+          <el-menu-item index="positions">持仓</el-menu-item>
+          <el-menu-item index="candidates">候选池</el-menu-item>
+          <el-menu-item index="trades">成交与订单</el-menu-item>
+          <el-menu-item index="curve">收益曲线</el-menu-item>
+        </el-sub-menu>
+
+        <el-sub-menu index="m-astock">
+          <template #title><span>A股投资池</span></template>
+          <el-menu-item index="astock">投资池与确认</el-menu-item>
+          <el-menu-item index="astock-scan">全市场扫描</el-menu-item>
+          <el-menu-item index="astock-push">推送记录</el-menu-item>
+        </el-sub-menu>
+
+        <el-sub-menu index="m-system">
+          <template #title><span>系统（两个模块共用）</span></template>
+          <el-menu-item index="host">机器监控</el-menu-item>
+          <el-menu-item index="events">异常与告警</el-menu-item>
+          <el-menu-item index="params">当前参数</el-menu-item>
+        </el-sub-menu>
       </el-menu>
     </aside>
 
@@ -397,6 +521,207 @@ const app = createApp({
       <div v-else-if="active === 'curve'" class="card">
         <h3 style="margin-top:0">收益曲线（模拟净值）</h3>
         <div id="equity-chart" class="chart"></div>
+      </div>
+
+      <!-- A股投资池（模块 11）：本模块唯一的写操作「已接收」在这里 -->
+      <div v-else-if="active === 'astock'">
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+            <h3 style="margin:0">A股投资池
+              <span style="color:#8492a6;font-size:12px;font-weight:400">每交易日 12:00 用 11:30 收盘价计算并推送</span>
+            </h3>
+            <div>
+              <el-tag style="margin-right:8px">在池 {{ astockPool.length }} 只</el-tag>
+              <el-tag type="warning" style="margin-right:8px">未确认 {{ astockUnconfirmed().length }} 条</el-tag>
+              <el-button size="small" type="primary" :loading="astockLoading"
+                         :disabled="!astockUnconfirmed().length" @click="ackAllUnconfirmed">全部已接收</el-button>
+            </div>
+          </div>
+          <div style="margin-top:8px;color:#8492a6;font-size:12px;line-height:1.6">
+            入池 = 财务准入通过 <b>且</b> 股息率 ≥ 5.0%；出池门槛 4.7%（滞回，防边界抖动）。
+            分红变化 / 财务失效两类事件排在前面 —— 它们必须当天看。<br/>
+            「已接收」= 我知道了，<b>不等于我买了</b>：确认后该股不再推送（即使股息率涨到 8%）；
+            但它状态一变（出池 / 再入池）会生成新事件、重新每天推，<b>不存在永久静默</b>。<br/>
+            本页只做筛选、<b>不下单</b>：财务准入通过 ≠ 可以买，最终判断由人工 / 另一个 agent 负责。
+          </div>
+        </div>
+
+        <div class="card">
+          <el-tabs v-model="astockTab">
+            <el-tab-pane label="待处理（未确认）" name="unconfirmed">
+              <el-table :data="astockUnconfirmed()" stripe empty-text="没有待处理事件（都确认过了）">
+                <el-table-column label="时间" width="140">
+                  <template #default="s">{{ s.row.eventTime ? s.row.eventTime.replace('T',' ').slice(0,16) : '-' }}</template>
+                </el-table-column>
+                <el-table-column prop="stockCode" label="代码" width="90" />
+                <el-table-column prop="stockName" label="名称" width="120" />
+                <el-table-column label="事件" width="90">
+                  <template #default="s"><el-tag :type="astockTagType(s.row)">{{ astockEventText(s.row) }}</el-tag></template>
+                </el-table-column>
+                <el-table-column label="原因" min-width="320">
+                  <template #default="s">{{ astockReason(s.row) }}</template>
+                </el-table-column>
+                <el-table-column label="股息率" width="100">
+                  <template #default="s">{{ s.row.dividendYield != null ? s.row.dividendYield + '%' : '-' }}</template>
+                </el-table-column>
+                <el-table-column label="11:30" width="90">
+                  <template #default="s">{{ s.row.price != null ? s.row.price : '-' }}</template>
+                </el-table-column>
+                <el-table-column label="操作" width="100" fixed="right">
+                  <template #default="s">
+                    <el-button size="small" type="primary" @click="ackEvents([s.row.id])">已接收</el-button>
+                  </template>
+                </el-table-column>
+              </el-table>
+            </el-tab-pane>
+
+            <el-tab-pane :label="'当前在池 ' + astockPool.length" name="pool">
+              <el-table :data="astockPool" stripe empty-text="池子为空（还没到 12:00 跑过，或今天没有符合条件的股票）">
+                <el-table-column prop="stockCode" label="代码" width="90" />
+                <el-table-column prop="stockName" label="名称" width="120" />
+                <el-table-column label="入池时间" width="150">
+                  <template #default="s">{{ s.row.eventTime ? s.row.eventTime.replace('T',' ').slice(0,16) : '-' }}</template>
+                </el-table-column>
+                <el-table-column label="入池时股息率" width="130">
+                  <template #default="s">{{ s.row.dividendYield != null ? s.row.dividendYield + '%' : '-' }}</template>
+                </el-table-column>
+                <el-table-column label="入池价" width="100">
+                  <template #default="s">{{ s.row.price != null ? s.row.price : '-' }}</template>
+                </el-table-column>
+                <el-table-column label="说明" min-width="280">
+                  <template #default="s">{{ astockReason(s.row) }}</template>
+                </el-table-column>
+              </el-table>
+            </el-tab-pane>
+
+            <el-tab-pane label="全部事件" name="all">
+              <el-table :data="astockEvents" stripe empty-text="还没有任何事件（12:00 跑过一轮之后才会有）">
+                <el-table-column label="时间" width="140">
+                  <template #default="s">{{ s.row.eventTime ? s.row.eventTime.replace('T',' ').slice(0,16) : '-' }}</template>
+                </el-table-column>
+                <el-table-column prop="stockCode" label="代码" width="90" />
+                <el-table-column prop="stockName" label="名称" width="120" />
+                <el-table-column label="事件" width="90">
+                  <template #default="s"><el-tag :type="astockTagType(s.row)">{{ astockEventText(s.row) }}</el-tag></template>
+                </el-table-column>
+                <el-table-column label="原因" min-width="320">
+                  <template #default="s">{{ astockReason(s.row) }}</template>
+                </el-table-column>
+                <el-table-column label="股息率" width="100">
+                  <template #default="s">{{ s.row.dividendYield != null ? s.row.dividendYield + '%' : '-' }}</template>
+                </el-table-column>
+                <el-table-column label="状态" width="100">
+                  <template #default="s">
+                    <el-tag :type="s.row.confirmed ? 'info' : 'warning'">{{ s.row.confirmed ? '已接收' : '待处理' }}</el-tag>
+                  </template>
+                </el-table-column>
+              </el-table>
+            </el-tab-pane>
+          </el-tabs>
+        </div>
+      </div>
+
+      <!-- A股：全市场扫描（行情层全量、财务层按需） -->
+      <div v-else-if="active === 'astock-scan'">
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+            <h3 style="margin:0">全市场扫描
+              <span style="color:#8492a6;font-size:12px;font-weight:400">每交易日 11:30 快照，按股息率降序</span>
+            </h3>
+            <div>
+              <el-select v-model="astockScanMinYield" size="small" style="width:170px;margin-right:8px"
+                         @change="loadScan()">
+                <el-option :value="0" label="全部分红股" />
+                <el-option :value="3" label="股息率 ≥ 3%" />
+                <el-option :value="4.7" label="≥ 4.7%（出池线）" />
+                <el-option :value="5" label="≥ 5%（入池线）" />
+                <el-option :value="6" label="≥ 6%" />
+              </el-select>
+              <el-button size="small" :loading="astockScanLoading" @click="loadScan()">刷新</el-button>
+            </div>
+          </div>
+
+          <div class="metric" style="margin-top:12px">
+            <div class="item"><div class="label">当日行情覆盖</div><div class="value">{{ astockScan?.total ?? '-' }}</div>
+              <div class="hint">全市场个股数（停牌无价的不算）</div></div>
+            <div class="item"><div class="label">有可用分红</div><div class="value">{{ astockScan?.withDividend ?? '-' }}</div>
+              <div class="hint">能算出股息率的只数，其余是没分红或分红记录缺失</div></div>
+            <div class="item"><div class="label">股息率 ≥ 4.7%</div><div class="value">{{ astockScan?.atLeastExit ?? '-' }}</div>
+              <div class="hint">已跌破就不再留在池里（出池线）</div></div>
+            <div class="item"><div class="label">股息率 ≥ 5%</div><div class="value">{{ astockScan?.atLeastEntry ?? '-' }}</div>
+              <div class="hint">"可能入池"的池子大小；能否真进池看财务准入</div></div>
+            <div class="item"><div class="label">交易日</div><div class="value" style="font-size:16px">{{ astockScan?.tradeDate || '-' }}</div>
+              <div class="hint">库里最近一天有 11:30 行情的数据</div></div>
+          </div>
+
+          <el-alert type="info" :closable="false" style="margin-top:12px"
+            title="这张表是「行情层全市场」，不是「全市场财务筛选结果」"
+            description="5000+ 只都拉了行情、都算了股息率；但财务准入只对候选（股息率 ≥ 4.7% 或在池）按需拉取过。所以高股息却没进池，可能是财务没过，也可能只是还没评估——这正是设计 3.1 的口径：财务准入是闸门，股息率只是触发器。" />
+        </div>
+
+        <div class="card">
+          <el-table :data="astockScan?.rows || []" stripe
+                    empty-text="还没有行情数据（要等 12:00 任务跑过一轮，或库里没有任何 astock_quote 记录）">
+            <el-table-column prop="stockCode" label="代码" width="90" />
+            <el-table-column prop="stockName" label="名称" width="120" />
+            <el-table-column label="11:30 价" width="100">
+              <template #default="s">{{ s.row.close != null ? s.row.close : '-' }}</template>
+            </el-table-column>
+            <el-table-column label="股息率" width="110" sortable>
+              <template #default="s"><b>{{ s.row.dividendYield != null ? s.row.dividendYield + '%' : '-' }}</b></template>
+            </el-table-column>
+            <el-table-column label="DPS(元/股)" width="120">
+              <template #default="s">{{ s.row.dpsUsed != null ? s.row.dpsUsed : '-' }}</template>
+            </el-table-column>
+            <el-table-column label="总市值" width="120">
+              <template #default="s">
+                {{ s.row.totalMarketCap != null ? (Number(s.row.totalMarketCap) / 100000000).toFixed(1) + ' 亿' : '-' }}
+              </template>
+            </el-table-column>
+            <el-table-column label="状态" min-width="160">
+              <template #default="s">
+                <el-tag v-if="s.row.inPool === 1" type="success">在池</el-tag>
+                <el-tag v-else-if="s.row.isSt === 1" type="danger">ST</el-tag>
+                <span v-else style="color:#c0c4cc">未在池</span>
+              </template>
+            </el-table-column>
+          </el-table>
+        </div>
+      </div>
+
+      <!-- A股：推送记录 -->
+      <div v-else-if="active === 'astock-push'" class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+          <h3 style="margin:0">推送记录
+            <span style="color:#8492a6;font-size:12px;font-weight:400">核对"那天推了什么、发成功没有"</span>
+          </h3>
+          <div>
+            <el-date-picker v-model="astockPushDate" type="date" size="small" value-format="YYYY-MM-DD"
+                            placeholder="默认今天" style="width:150px;margin-right:8px" @change="loadPushLog()" />
+            <el-button size="small" @click="loadPushLog()">刷新</el-button>
+          </div>
+        </div>
+        <div style="margin-top:8px;color:#8492a6;font-size:12px">
+          批次标记行（事件ID=0）代表这一批已经发过；同一天重跑不会重复发信。
+          发送失败（FAILED）不算"发过"，当天重跑会补发。
+        </div>
+        <el-table :data="astockPushLog" stripe style="margin-top:8px"
+                  empty-text="这一天没有推送记录（非交易日、或 12:00 还没跑）">
+          <el-table-column prop="pushDate" label="日期" width="120" />
+          <el-table-column prop="pushTime" label="时点" width="90" />
+          <el-table-column prop="stockCode" label="股票" width="100" />
+          <el-table-column prop="eventId" label="事件ID" width="90" />
+          <el-table-column label="状态" width="110">
+            <template #default="s">
+              <el-tag :type="s.row.sendStatus === 'SUCCESS' ? 'success'
+                             : s.row.sendStatus === 'FAILED' ? 'danger' : 'info'">{{ s.row.sendStatus }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="发送时间" width="170">
+            <template #default="s">{{ s.row.sentAt ? s.row.sentAt.replace('T',' ').slice(0,19) : '-' }}</template>
+          </el-table-column>
+          <el-table-column prop="failReason" label="失败原因" min-width="200" />
+        </el-table>
       </div>
 
       <!-- 异常与告警 -->

@@ -1,0 +1,576 @@
+package com.quantification.astock.rule;
+
+import com.quantification.astock.AstockProperties;
+import com.quantification.astock.entity.AstockDividend;
+import com.quantification.astock.entity.AstockFinancial;
+import com.quantification.astock.rule.AstockDividendMath.YearDividend;
+import com.quantification.astock.model.AstockRuleCode;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.springframework.stereotype.Component;
+
+/**
+ * 财务准入规则引擎（设计第 4 章 A~E 组，以凌霄泵业标定）。
+ *
+ * <p><b>语义</b>：输出「通过 / 不通过 + 原因」，不是"可以买"。本模块只负责排除。
+ *
+ * <p><b>标定锚</b>：凌霄泵业 002884 —— 按这套规则 2023-2025 应稳定在池内，
+ * 2026 三季报后因 D1（毛利率 3 年累计下滑 6.05pct &gt; 5）出池。
+ * 这正是规则该做的事：好公司在变差时先被踢出去，等它恢复再重新进池。
+ *
+ * <p><b>数据缺失一律判不通过</b>（设计第 4 章 E 组最后一条），因为"默认放行"会造成假入池。
+ * 唯一的例外是 E4（质押比例）、E5（立案调查）：v1 没有可靠的免费批量数据源，
+ * 标记 UNCHECKED 并在邮件里提示人工核验。
+ *
+ * <p>本类是纯函数式的：不碰数据库、不发请求，所有输入由调用方给全，方便单测。
+ */
+@Component
+public class AstockRuleEngine {
+
+    /** 阈值（来自 application.yml 的 astock.rules）。 */
+    private final AstockProperties.Rules rules;
+
+    /**
+     * @param properties 模块参数
+     */
+    public AstockRuleEngine(AstockProperties properties) {
+        this.rules = properties.rules();
+    }
+
+    /**
+     * 评估一只股票的财务准入。
+     *
+     * @param stockCode  6 位代码
+     * @param stockName  股票简称（用来识别 ST 前缀）
+     * @param asOf       评估基准日（回测时传历史日期，只使用该日之前已公告的数据）
+     * @param periods    该股票的全部财务快照（任意顺序，内部会排序过滤）
+     * @param dividends  该股票的全部分红记录
+     * @param listDate   上市日期（可为空，空则 E3 判数据缺失）
+     * @return 准入结论 + 每条规则的明细
+     */
+    public AstockAdmission evaluate(String stockCode, String stockName, LocalDate asOf,
+                                    List<AstockFinancial> periods, List<AstockDividend> dividends,
+                                    LocalDate listDate) {
+        // 只使用基准日之前（含当天）已公告的数据：回测 2025 年报时不能提前用到 2026 三季报。
+        // 同一报告期可能有多个版本（财报更正），只取版本号最大的那条，否则会拿旧数判新账。
+        List<AstockFinancial> usable = periods.stream()
+                .filter(p -> p.getReportPeriod() != null && !p.getReportPeriod().isAfter(asOf))
+                .sorted(Comparator.comparing(AstockFinancial::getReportPeriod).reversed()
+                        .thenComparing(p -> p.getDataVersion() == null ? 0 : p.getDataVersion(), Comparator.reverseOrder()))
+                .collect(java.util.stream.Collectors.collectingAndThen(
+                        java.util.stream.Collectors.toMap(AstockFinancial::getReportPeriod, p -> p,
+                                (first, second) -> first, java.util.LinkedHashMap::new),
+                        list -> new ArrayList<>(list.values())));
+        List<AstockFinancial> annuals = usable.stream()
+                .filter(AstockFinancial::isAnnual)
+                .sorted(Comparator.comparing(AstockFinancial::getReportPeriod).reversed())
+                .toList();
+        AstockFinancial latest = usable.isEmpty() ? null : usable.get(0);
+        AstockFinancial latestAnnual = annuals.isEmpty() ? null : annuals.get(0);
+
+        Map<Integer, YearDividend> byYear = AstockDividendMath.byYear(dividends);
+        int asOfYear = asOf.getYear();
+        Set<Integer> lossYears = new HashSet<>();
+        for (AstockFinancial annual : annuals) {
+            if (annual.getNetProfit() != null && annual.getNetProfit().signum() <= 0) {
+                lossYears.add(annual.getReportPeriod().getYear());
+            }
+        }
+
+        List<AstockRuleOutcome> outcomes = new ArrayList<>();
+
+        // ---------------- A 分红 ----------------
+        int streak = AstockDividendMath.consecutiveCashYears(byYear, asOfYear, lossYears);
+        outcomes.add(streak >= rules.dividendStreakYears()
+                ? AstockRuleOutcome.pass(AstockRuleCode.A1_DIVIDEND_STREAK,
+                        streak + " 年连续现金分红（阈值 ≥" + rules.dividendStreakYears() + "）")
+                : AstockRuleOutcome.fail(AstockRuleCode.A1_DIVIDEND_STREAK,
+                        "连续现金分红仅 " + streak + " 年（阈值 ≥" + rules.dividendStreakYears() + "）"));
+
+        AstockDividendMath.dpsChangePct(byYear, asOfYear, 3)
+                .ifPresentOrElse(change -> outcomes.add(
+                                change.compareTo(BigDecimal.valueOf(rules.dpsChangeMin())) >= 0
+                                        ? AstockRuleOutcome.pass(AstockRuleCode.A2_DPS_CHANGE,
+                                                "近 3 年 DPS 变化 " + change.toPlainString() + "%")
+                                        : AstockRuleOutcome.fail(AstockRuleCode.A2_DPS_CHANGE,
+                                                "近 3 年 DPS 下降 " + change.toPlainString() + "%（阈值 ≥"
+                                                        + rules.dpsChangeMin() + "%）")),
+                        () -> outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.A2_DPS_CHANGE,
+                                "近 3 年 DPS 数据不足")));
+
+        // A3 分红率：取最近完整年度（LF），>100% 直接排除
+        if (latestAnnual == null || byYear.get(latestAnnual.getReportPeriod().getYear()) == null) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.A3_PAYOUT_RANGE, "最近年度分红数据缺失"));
+        } else {
+            YearDividend lastYear = byYear.get(latestAnnual.getReportPeriod().getYear());
+            BigDecimal payout = lastYear.payoutPct();
+            if (payout == null) {
+                outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.A3_PAYOUT_RANGE,
+                        "EPS 缺失或≤0（亏损年份仍分红，按 10.1 建议排除）"));
+            } else if (payout.compareTo(BigDecimal.valueOf(100)) > 0) {
+                outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.A3_PAYOUT_RANGE,
+                        "分红率 " + payout.toPlainString() + "% > 100%（吃老本/借债分红）"));
+            } else if (payout.compareTo(BigDecimal.valueOf(rules.payoutMin())) < 0
+                    || payout.compareTo(BigDecimal.valueOf(rules.payoutMax())) > 0) {
+                outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.A3_PAYOUT_RANGE,
+                        "分红率 " + payout.toPlainString() + "% 不在 " + rules.payoutMin() + "~"
+                                + rules.payoutMax() + "% 区间"));
+            } else {
+                outcomes.add(AstockRuleOutcome.pass(AstockRuleCode.A3_PAYOUT_RANGE,
+                        "分红率 " + payout.toPlainString() + "%"));
+            }
+        }
+
+        // A4 现金分红占利润分配比例（送转按 1 元面值折算）
+        if (latestAnnual == null || byYear.get(latestAnnual.getReportPeriod().getYear()) == null
+                || byYear.get(latestAnnual.getReportPeriod().getYear()).cashSharePct() == null) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.A4_CASH_SHARE, "最近年度利润分配数据缺失"));
+        } else {
+            YearDividend lastYear = byYear.get(latestAnnual.getReportPeriod().getYear());
+            BigDecimal cashShare = lastYear.cashSharePct();
+            outcomes.add(cashShare.compareTo(BigDecimal.valueOf(rules.cashShareMin())) >= 0
+                    ? AstockRuleOutcome.pass(AstockRuleCode.A4_CASH_SHARE,
+                            "现金分红占利润分配 " + cashShare.toPlainString() + "%")
+                    : AstockRuleOutcome.fail(AstockRuleCode.A4_CASH_SHARE,
+                            "现金分红占比仅 " + cashShare.toPlainString() + "%（送转 "
+                                    + lastYear.bonusPer10().stripTrailingZeros().toPlainString() + " 股/10股）"));
+        }
+
+        // A5 分红 / 自由现金流
+        addDividendToFcf(outcomes, latestAnnual, byYear);
+
+        // A6 分红率 3 年变化幅度
+        addPayoutStability(outcomes, latestAnnual, byYear);
+
+        // ---------------- B 现金流与利润质量 ----------------
+        addOcfToNetProfit5y(outcomes, annuals);
+        addDeductedRatio(outcomes, latestAnnual);
+        addGrowthGap(outcomes, latest, AstockRuleCode.B3_RECEIVABLES_GROWTH, true);
+        addGrowthGap(outcomes, latest, AstockRuleCode.B4_INVENTORY_GROWTH, false);
+        addGoodwillRatio(outcomes, latest, latestAnnual);
+
+        // ---------------- C 负债与资产 ----------------
+        addDebtToEbitda(outcomes, latestAnnual);
+        addNetCash(outcomes, latestAnnual);
+        addDebtRatio(outcomes, latestAnnual);
+
+        // ---------------- D 趋势 ----------------
+        addGrossMarginDecline(outcomes, latest, annuals);
+        addProfitYoyTrend(outcomes, usable);
+        addOcfToNpTrend(outcomes, usable);
+        addRoeTrend(outcomes, annuals);
+
+        // ---------------- E 排除项 ----------------
+        boolean st = isSt(stockName);
+        outcomes.add(st
+                ? AstockRuleOutcome.fail(AstockRuleCode.E1_ST_STATUS, "简称含 ST/*ST：" + stockName)
+                : AstockRuleOutcome.pass(AstockRuleCode.E1_ST_STATUS, "非 ST"));
+
+        if (latestAnnual == null || latestAnnual.getAuditOpinion() == null) {
+            outcomes.add(AstockRuleOutcome.unchecked(AstockRuleCode.E2_AUDIT_OPINION,
+                    "接口未返回审计意见（季报本身无审计意见），需人工核验"));
+        } else if (latestAnnual.getAuditOpinion().contains("标准无保留")) {
+            outcomes.add(AstockRuleOutcome.pass(AstockRuleCode.E2_AUDIT_OPINION,
+                    "近一期审计意见：" + latestAnnual.getAuditOpinion()));
+        } else {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.E2_AUDIT_OPINION,
+                    "审计意见：" + latestAnnual.getAuditOpinion()));
+        }
+
+        if (listDate == null) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.E3_LISTED_YEARS, "上市日期缺失"));
+        } else {
+            long years = ChronoUnit.YEARS.between(listDate, asOf);
+            outcomes.add(years >= rules.listedYearsMin()
+                    ? AstockRuleOutcome.pass(AstockRuleCode.E3_LISTED_YEARS, "上市 " + years + " 年")
+                    : AstockRuleOutcome.fail(AstockRuleCode.E3_LISTED_YEARS,
+                            "上市仅 " + years + " 年（阈值 ≥" + rules.listedYearsMin() + "）"));
+        }
+
+        for (AstockRuleCode code : new AstockRuleCode[]{AstockRuleCode.E4_PLEDGE_RATIO,
+                AstockRuleCode.E5_INVESTIGATION}) {
+            outcomes.add(AstockRuleOutcome.unchecked(code, "v1 无免费数据源，需人工核验"));
+        }
+
+        return AstockAdmission.of(outcomes);
+    }
+
+    // ------------------------------------------------------------------
+    // A5 / A6
+    // ------------------------------------------------------------------
+
+    /** A5：现金分红总额 / (经营现金流 − 资本开支) ≤ 1.0。 */
+    private void addDividendToFcf(List<AstockRuleOutcome> outcomes, AstockFinancial annual,
+                                  Map<Integer, YearDividend> byYear) {
+        if (annual == null) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.A5_DIVIDEND_TO_FCF, "最近年报缺失"));
+            return;
+        }
+        YearDividend year = byYear.get(annual.getReportPeriod().getYear());
+        BigDecimal dps = year == null ? BigDecimal.ZERO : year.dps();
+        if (dps.signum() <= 0 || annual.getShareCapital() == null || annual.getOcf() == null) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.A5_DIVIDEND_TO_FCF,
+                    "分红总额或现金流数据缺失"));
+            return;
+        }
+        BigDecimal totalDividend = dps.multiply(annual.getShareCapital());
+        BigDecimal capex = annual.getCapex() == null ? BigDecimal.ZERO : annual.getCapex();
+        BigDecimal fcf = annual.getOcf().subtract(capex);
+        if (fcf.signum() <= 0) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.A5_DIVIDEND_TO_FCF,
+                    "自由现金流为负（OCF " + yi(annual.getOcf()) + " − capex " + yi(capex) + "）"));
+            return;
+        }
+        BigDecimal ratio = totalDividend.divide(fcf, 2, RoundingMode.HALF_UP);
+        outcomes.add(ratio.compareTo(BigDecimal.valueOf(rules.dividendToFcfMax())) <= 0
+                ? AstockRuleOutcome.pass(AstockRuleCode.A5_DIVIDEND_TO_FCF,
+                        "分红/自由现金流 " + ratio.toPlainString() + "（" + yi(totalDividend) + " / " + yi(fcf) + "）")
+                : AstockRuleOutcome.fail(AstockRuleCode.A5_DIVIDEND_TO_FCF,
+                        "分红/自由现金流 " + ratio.toPlainString() + " > " + rules.dividendToFcfMax()));
+    }
+
+    /** A6：最近 3 个完整年度分红率的最大变化幅度 ≤ 30pct。 */
+    private void addPayoutStability(List<AstockRuleOutcome> outcomes, AstockFinancial annual,
+                                    Map<Integer, YearDividend> byYear) {
+        if (annual == null) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.A6_PAYOUT_STABILITY, "最近年报缺失"));
+            return;
+        }
+        int latestYear = annual.getReportPeriod().getYear();
+        List<BigDecimal> payouts = new ArrayList<>();
+        for (int year = latestYear - 2; year <= latestYear; year++) {
+            YearDividend row = byYear.get(year);
+            if (row == null || row.payoutPct() == null) {
+                outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.A6_PAYOUT_STABILITY,
+                        "近 3 年分红率数据不足（缺 " + year + "）"));
+                return;
+            }
+            payouts.add(row.payoutPct());
+        }
+        BigDecimal max = payouts.stream().max(BigDecimal::compareTo).orElseThrow();
+        BigDecimal min = payouts.stream().min(BigDecimal::compareTo).orElseThrow();
+        BigDecimal spread = max.subtract(min);
+        outcomes.add(spread.compareTo(BigDecimal.valueOf(rules.payoutChangeMax())) <= 0
+                ? AstockRuleOutcome.pass(AstockRuleCode.A6_PAYOUT_STABILITY,
+                        "近 3 年分红率波动 " + spread.toPlainString() + "pct")
+                : AstockRuleOutcome.fail(AstockRuleCode.A6_PAYOUT_STABILITY,
+                        "近 3 年分红率波动 " + spread.toPlainString() + "pct > " + rules.payoutChangeMax() + "pct"));
+    }
+
+    // ------------------------------------------------------------------
+    // B1 ~ B5
+    // ------------------------------------------------------------------
+
+    /** B1：近 5 年年报「经营现金流合计 / 净利润合计」≥ 0.9。 */
+    private void addOcfToNetProfit5y(List<AstockRuleOutcome> outcomes, List<AstockFinancial> annuals) {
+        if (annuals.size() < 5) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.B1_OCF_TO_NP,
+                    "年报不足 5 期（只有 " + annuals.size() + " 期），无法累计判定"));
+            return;
+        }
+        BigDecimal ocf = BigDecimal.ZERO;
+        BigDecimal profit = BigDecimal.ZERO;
+        for (int i = 0; i < 5; i++) {
+            AstockFinancial annual = annuals.get(i);
+            if (annual.getOcf() == null || annual.getNetProfit() == null) {
+                outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.B1_OCF_TO_NP,
+                        "近 5 年现金流/净利润数据缺失（" + annual.getReportPeriod() + "）"));
+                return;
+            }
+            ocf = ocf.add(annual.getOcf());
+            profit = profit.add(annual.getNetProfit());
+        }
+        if (profit.signum() <= 0) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.B1_OCF_TO_NP, "近 5 年净利润合计 ≤ 0"));
+            return;
+        }
+        BigDecimal ratio = ocf.divide(profit, 2, RoundingMode.HALF_UP);
+        outcomes.add(ratio.compareTo(BigDecimal.valueOf(rules.ocfToNp5yMin())) >= 0
+                ? AstockRuleOutcome.pass(AstockRuleCode.B1_OCF_TO_NP, "5 年 OCF/净利 " + ratio.toPlainString())
+                : AstockRuleOutcome.fail(AstockRuleCode.B1_OCF_TO_NP,
+                        "5 年 OCF/净利 " + ratio.toPlainString() + " < " + rules.ocfToNp5yMin()));
+    }
+
+    /** B2：扣非净利润 / 净利润 ≥ 85%。 */
+    private void addDeductedRatio(List<AstockRuleOutcome> outcomes, AstockFinancial annual) {
+        if (annual == null || annual.getDeductedNetProfit() == null || annual.getNetProfit() == null
+                || annual.getNetProfit().signum() <= 0) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.B2_DEDUCTED_RATIO, "扣非/净利润数据缺失或净利润≤0"));
+            return;
+        }
+        BigDecimal pct = annual.getDeductedNetProfit().multiply(BigDecimal.valueOf(100))
+                .divide(annual.getNetProfit(), 2, RoundingMode.HALF_UP);
+        outcomes.add(pct.compareTo(BigDecimal.valueOf(rules.deductedRatioMin())) >= 0
+                ? AstockRuleOutcome.pass(AstockRuleCode.B2_DEDUCTED_RATIO, "扣非占比 " + pct.toPlainString() + "%")
+                : AstockRuleOutcome.fail(AstockRuleCode.B2_DEDUCTED_RATIO,
+                        "扣非占比 " + pct.toPlainString() + "% < " + rules.deductedRatioMin() + "%"));
+    }
+
+    /** B3/B4：应收（存货）增速 − 营收增速 ≤ +10pct。 */
+    private void addGrowthGap(List<AstockRuleOutcome> outcomes, AstockFinancial latest, AstockRuleCode code,
+                              boolean receivables) {
+        if (latest == null) {
+            outcomes.add(AstockRuleOutcome.fail(code, "最新报告期缺失"));
+            return;
+        }
+        BigDecimal assetYoy = receivables ? latest.getAccountsReceYoy() : latest.getInventoryYoy();
+        BigDecimal revenueYoy = latest.getRevenueYoy();
+        String what = receivables ? "应收账款" : "存货";
+        if (assetYoy == null || revenueYoy == null) {
+            outcomes.add(AstockRuleOutcome.fail(code, what + "或营收同比数据缺失"));
+            return;
+        }
+        BigDecimal gap = assetYoy.subtract(revenueYoy);
+        double limit = receivables ? rules.receivablesGapMax() : rules.inventoryGapMax();
+        outcomes.add(gap.compareTo(BigDecimal.valueOf(limit)) <= 0
+                ? AstockRuleOutcome.pass(code, what + "增速 − 营收增速 " + gap.stripTrailingZeros().toPlainString()
+                        + "pct")
+                : AstockRuleOutcome.fail(code, what + "增速 − 营收增速 " + gap.stripTrailingZeros().toPlainString()
+                        + "pct > " + limit + "pct"));
+    }
+
+    /** B5：商誉 / 净资产 ≤ 10%。 */
+    private void addGoodwillRatio(List<AstockRuleOutcome> outcomes, AstockFinancial latest,
+                                  AstockFinancial annual) {
+        BigDecimal goodwill = firstNonNull(latest == null ? null : latest.getGoodwill(),
+                annual == null ? null : annual.getGoodwill());
+        BigDecimal equity = firstNonNull(latest == null ? null : latest.getEquity(),
+                annual == null ? null : annual.getEquity());
+        BigDecimal totalAssets = firstNonNull(latest == null ? null : latest.getTotalAssets(),
+                annual == null ? null : annual.getTotalAssets());
+        // 东财对"没有商誉"的公司返回 null 而不是 0（凌霄就是）；有总资产却没有商誉这一项 = 商誉为 0，
+        // 否则所有干净公司都会被这条误杀。
+        if (goodwill == null && totalAssets != null) {
+            goodwill = BigDecimal.ZERO;
+        }
+        if (goodwill == null || equity == null || equity.signum() <= 0) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.B5_GOODWILL_RATIO, "商誉/净资产数据缺失"));
+            return;
+        }
+        BigDecimal pct = goodwill.multiply(BigDecimal.valueOf(100)).divide(equity, 2, RoundingMode.HALF_UP);
+        outcomes.add(pct.compareTo(BigDecimal.valueOf(rules.goodwillRatioMax())) <= 0
+                ? AstockRuleOutcome.pass(AstockRuleCode.B5_GOODWILL_RATIO, "商誉/净资产 " + pct.toPlainString() + "%")
+                : AstockRuleOutcome.fail(AstockRuleCode.B5_GOODWILL_RATIO,
+                        "商誉/净资产 " + pct.toPlainString() + "% > " + rules.goodwillRatioMax() + "%"));
+    }
+
+    // ------------------------------------------------------------------
+    // C1 ~ C3
+    // ------------------------------------------------------------------
+
+    /**
+     * C1：有息负债 / EBITDA ≤ 1.5。
+     *
+     * <p>口径说明：接口没有直接给 EBITDA（缺折旧摊销），这里用<b>息税前利润 EBIT</b> 近似，
+     * 并且取 EBIT 与净利润的较大者，保证分母不为负、也不会把亏损公司判成"杠杆很低"。
+     * 对无息负债的公司（如凌霄，C1=0）没有影响；对重资产公司口径偏保守（分母偏小 → 更容易判 FAIL）。
+     */
+    private void addDebtToEbitda(List<AstockRuleOutcome> outcomes, AstockFinancial annual) {
+        if (annual == null || annual.getInterestBearingDebt() == null) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.C1_DEBT_TO_EBITDA, "有息负债数据缺失"));
+            return;
+        }
+        BigDecimal debt = annual.getInterestBearingDebt();
+        BigDecimal ebitda = max(nz(annual.getEbit()), nz(annual.getNetProfit()));
+        if (debt.signum() == 0) {
+            outcomes.add(AstockRuleOutcome.pass(AstockRuleCode.C1_DEBT_TO_EBITDA, "无有息负债"));
+            return;
+        }
+        if (ebitda.signum() <= 0) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.C1_DEBT_TO_EBITDA, "有息负债但 EBIT ≤ 0"));
+            return;
+        }
+        BigDecimal ratio = debt.divide(ebitda, 2, RoundingMode.HALF_UP);
+        outcomes.add(ratio.compareTo(BigDecimal.valueOf(rules.debtToEbitdaMax())) <= 0
+                ? AstockRuleOutcome.pass(AstockRuleCode.C1_DEBT_TO_EBITDA, "有息负债/EBIT ≈ " + ratio.toPlainString())
+                : AstockRuleOutcome.fail(AstockRuleCode.C1_DEBT_TO_EBITDA,
+                        "有息负债/EBIT ≈ " + ratio.toPlainString() + " > " + rules.debtToEbitdaMax()));
+    }
+
+    /** C2：货币资金 ≥ 有息负债（净现金）。 */
+    private void addNetCash(List<AstockRuleOutcome> outcomes, AstockFinancial annual) {
+        if (annual == null || annual.getCash() == null || annual.getInterestBearingDebt() == null) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.C2_NET_CASH, "货币资金或有息负债数据缺失"));
+            return;
+        }
+        outcomes.add(annual.getCash().compareTo(annual.getInterestBearingDebt()) >= 0
+                ? AstockRuleOutcome.pass(AstockRuleCode.C2_NET_CASH,
+                        "货币资金 " + yi(annual.getCash()) + " ≥ 有息负债 " + yi(annual.getInterestBearingDebt()))
+                : AstockRuleOutcome.fail(AstockRuleCode.C2_NET_CASH,
+                        "货币资金 " + yi(annual.getCash()) + " < 有息负债 " + yi(annual.getInterestBearingDebt())));
+    }
+
+    /** C3：资产负债率 ≤ 50%。 */
+    private void addDebtRatio(List<AstockRuleOutcome> outcomes, AstockFinancial annual) {
+        if (annual == null || annual.getDebtRatio() == null) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.C3_DEBT_RATIO, "资产负债率数据缺失"));
+            return;
+        }
+        BigDecimal ratio = annual.getDebtRatio();
+        outcomes.add(ratio.compareTo(BigDecimal.valueOf(rules.debtRatioMax())) <= 0
+                ? AstockRuleOutcome.pass(AstockRuleCode.C3_DEBT_RATIO, "资产负债率 " + ratio.toPlainString() + "%")
+                : AstockRuleOutcome.fail(AstockRuleCode.C3_DEBT_RATIO,
+                        "资产负债率 " + ratio.toPlainString() + "% > " + rules.debtRatioMax() + "%"));
+    }
+
+    // ------------------------------------------------------------------
+    // D1 ~ D4
+    // ------------------------------------------------------------------
+
+    /**
+     * D1：近 3 年毛利率累计下滑 ≤ 5pct。
+     *
+     * <p>口径与设计一致：基线取「最近完整年报年份 − 2」那年的年报毛利率
+     * （凌霄：2025 年报时基线是 2023 的 37.91%，2026 三季报时基线仍是 2023 的 37.91%），
+     * 与"当前最新一期"比。这样 2025 年报算出来是 −2.24pct（通过），
+     * 2026 三季报算出来是 −6.05pct（失效）—— 与文档实测完全对齐。
+     */
+    private void addGrossMarginDecline(List<AstockRuleOutcome> outcomes, AstockFinancial latest,
+                                       List<AstockFinancial> annuals) {
+        if (latest == null || annuals.isEmpty() || latest.getGrossMargin() == null) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.D1_GROSS_MARGIN_DECLINE, "毛利率数据缺失"));
+            return;
+        }
+        int latestAnnualYear = annuals.get(0).getReportPeriod().getYear();
+        int baselineYear = latestAnnualYear - (rules.grossMarginDeclineYears() - 1);
+        AstockFinancial baseline = annuals.stream()
+                .filter(a -> a.getReportPeriod().getYear() == baselineYear)
+                .findFirst()
+                .orElse(null);
+        if (baseline == null || baseline.getGrossMargin() == null) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.D1_GROSS_MARGIN_DECLINE,
+                    "缺少 " + baselineYear + " 年报毛利率基线"));
+            return;
+        }
+        BigDecimal decline = baseline.getGrossMargin().subtract(latest.getGrossMargin());
+        outcomes.add(decline.compareTo(BigDecimal.valueOf(rules.grossMarginDeclineMax())) <= 0
+                ? AstockRuleOutcome.pass(AstockRuleCode.D1_GROSS_MARGIN_DECLINE,
+                        "毛利率 3 年累计下滑 " + decline.stripTrailingZeros().toPlainString() + "pct（"
+                                + baseline.getGrossMargin().stripTrailingZeros().toPlainString() + " → "
+                                + latest.getGrossMargin().stripTrailingZeros().toPlainString() + "）")
+                : AstockRuleOutcome.fail(AstockRuleCode.D1_GROSS_MARGIN_DECLINE,
+                        "毛利率 3 年累计下滑 " + decline.stripTrailingZeros().toPlainString() + "pct（"
+                                + baseline.getGrossMargin().stripTrailingZeros().toPlainString() + " → "
+                                + latest.getGrossMargin().stripTrailingZeros().toPlainString()
+                                + "，阈值 " + rules.grossMarginDeclineMax() + "）"));
+    }
+
+    /** D2：净利润同比连续 2 期 < −15% 失效。 */
+    private void addProfitYoyTrend(List<AstockRuleOutcome> outcomes, List<AstockFinancial> usable) {
+        int consecutive = 0;
+        for (AstockFinancial p : usable) {
+            if (p.getNetProfitYoy() == null) {
+                break;
+            }
+            if (p.getNetProfitYoy().compareTo(BigDecimal.valueOf(rules.profitYoyFail())) < 0) {
+                consecutive++;
+            } else {
+                break;
+            }
+        }
+        BigDecimal latestYoy = usable.isEmpty() ? null : usable.get(0).getNetProfitYoy();
+        outcomes.add(consecutive >= rules.profitYoyFailPeriods()
+                ? AstockRuleOutcome.fail(AstockRuleCode.D2_PROFIT_YOY,
+                        "净利润同比连续 " + consecutive + " 期低于 " + rules.profitYoyFail() + "%")
+                : AstockRuleOutcome.pass(AstockRuleCode.D2_PROFIT_YOY,
+                        latestYoy == null ? "净利润同比数据缺失（不单独判失效）"
+                                : "最新净利润同比 " + latestYoy.setScale(2, RoundingMode.HALF_UP) + "%"));
+    }
+
+    /** D3：经营现金流/净利润连续 2 期 < 0.8 失效。 */
+    private void addOcfToNpTrend(List<AstockRuleOutcome> outcomes, List<AstockFinancial> usable) {
+        int consecutive = 0;
+        for (AstockFinancial p : usable) {
+            if (p.getOcfToNetProfit() == null) {
+                break;
+            }
+            if (p.getOcfToNetProfit().compareTo(BigDecimal.valueOf(rules.ocfToNpFail())) < 0) {
+                consecutive++;
+            } else {
+                break;
+            }
+        }
+        outcomes.add(consecutive >= rules.ocfToNpFailPeriods()
+                ? AstockRuleOutcome.fail(AstockRuleCode.D3_OCF_TO_NP_TREND,
+                        "OCF/净利润连续 " + consecutive + " 期低于 " + rules.ocfToNpFail())
+                : AstockRuleOutcome.pass(AstockRuleCode.D3_OCF_TO_NP_TREND,
+                        usable.isEmpty() || usable.get(0).getOcfToNetProfit() == null ? "数据缺失（不单独判失效）"
+                                : "最新 OCF/净利润 " + usable.get(0).getOcfToNetProfit().setScale(2,
+                                        RoundingMode.HALF_UP)));
+    }
+
+    /** D4：最近 3 年年报 ROE 斜率向下且低于 10% → 失效。 */
+    private void addRoeTrend(List<AstockRuleOutcome> outcomes, List<AstockFinancial> annuals) {
+        if (annuals.size() < rules.roeTrendYears()) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.D4_ROE_TREND,
+                    "年报不足 " + rules.roeTrendYears() + " 期，无法看 ROE 趋势"));
+            return;
+        }
+        List<AstockFinancial> window = annuals.subList(0, rules.roeTrendYears());
+        if (window.stream().anyMatch(a -> a.getRoe() == null)) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.D4_ROE_TREND, "ROE 数据缺失"));
+            return;
+        }
+        BigDecimal latestRoe = window.get(0).getRoe();
+        BigDecimal earliestRoe = window.get(window.size() - 1).getRoe();
+        boolean downward = latestRoe.compareTo(earliestRoe) < 0;
+        boolean tooLow = latestRoe.compareTo(BigDecimal.valueOf(rules.roeTrendMin())) < 0;
+        if (downward && tooLow) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.D4_ROE_TREND,
+                    "ROE 趋势向下且仅 " + latestRoe.toPlainString() + "%（" + earliestRoe.toPlainString()
+                            + "% → " + latestRoe.toPlainString() + "%）"));
+        } else {
+            outcomes.add(AstockRuleOutcome.pass(AstockRuleCode.D4_ROE_TREND,
+                    "ROE " + earliestRoe.toPlainString() + "% → " + latestRoe.toPlainString() + "%"));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 小工具
+    // ------------------------------------------------------------------
+
+    /** 简称是否 ST/*ST（含退市风险警示的 *ST）。 */
+    static boolean isSt(String stockName) {
+        if (stockName == null) {
+            return false;
+        }
+        String upper = stockName.toUpperCase();
+        return upper.contains("ST");
+    }
+
+    /** 取第一个非空值。 */
+    private static BigDecimal firstNonNull(BigDecimal a, BigDecimal b) {
+        return a != null ? a : b;
+    }
+
+    /** 取较大值。 */
+    private static BigDecimal max(BigDecimal a, BigDecimal b) {
+        return a.compareTo(b) >= 0 ? a : b;
+    }
+
+    /** null 安全。 */
+    private static BigDecimal nz(BigDecimal value) {
+        return value == null ? BigDecimal.ZERO : value;
+    }
+
+    /** 元 → 「x.xx 亿」便于人读。 */
+    private static String yi(BigDecimal yuan) {
+        if (yuan == null) {
+            return "—";
+        }
+        return yuan.divide(BigDecimal.valueOf(100_000_000), 2, RoundingMode.HALF_UP) + " 亿";
+    }
+
+    /** 供测试断言阈值用（避免测试自己写死 5.0 / 4.7 之类的数字）。 */
+    public AstockProperties.Rules rules() {
+        return rules;
+    }
+}

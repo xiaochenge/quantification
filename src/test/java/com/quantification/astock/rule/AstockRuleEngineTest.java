@@ -1,0 +1,196 @@
+package com.quantification.astock.rule;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.quantification.astock.AstockProperties;
+import com.quantification.astock.AstockTestSupport;
+import com.quantification.astock.entity.AstockDividend;
+import com.quantification.astock.entity.AstockFinancial;
+import com.quantification.astock.model.AstockRuleCode;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+
+/**
+ * 财务准入规则引擎的标定测试（设计第 4、5 章，验收清单 12.2 前两条）。
+ *
+ * <p>核心断言只有两个，但它们就是整个模块的"标定锚"：
+ * <ol>
+ *   <li>凌霄泵业 2023-2025 应在池内（准入通过）；</li>
+ *   <li>凌霄泵业 2026Q3 应因 <b>D1 毛利率 −6.05pct</b> 出池，而不是因为别的规则。</li>
+ * </ol>
+ */
+class AstockRuleEngineTest {
+
+    /** 凌霄上市日（2017-08-10）。 */
+    private static final LocalDate LIST_DATE = LocalDate.of(2017, 8, 10);
+
+    private final AstockRuleEngine engine = new AstockRuleEngine(AstockTestSupport.props());
+
+    @Test
+    @DisplayName("凌霄 2025 年报口径：财务准入通过（在池）")
+    void lingxiaoPassesWith2025AnnualReport() {
+        AstockAdmission admission = engine.evaluate("002884", "凌霄泵业", LocalDate.of(2026, 4, 30),
+                AstockTestSupport.lingxiaoPeriods(false), AstockTestSupport.lingxiaoDividends(), LIST_DATE);
+
+        assertThat(admission.pass())
+                .as("凌霄 2023-2025 应稳定在池内，失败规则=%s", admission.failedCode())
+                .isTrue();
+        assertThat(admission.outcomes()).hasSizeGreaterThan(20);
+        assertThat(failedCodes(admission)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("凌霄 2026Q3：应因 D1 毛利率累计下滑 6.05pct 失效（验收第 2 条）")
+    void lingxiaoFailsOnGrossMarginDecline() {
+        AstockAdmission admission = engine.evaluate("002884", "凌霄泵业", LocalDate.of(2026, 11, 30),
+                AstockTestSupport.lingxiaoPeriods(true), AstockTestSupport.lingxiaoDividends(), LIST_DATE);
+
+        assertThat(admission.pass()).isFalse();
+        assertThat(admission.failedCode()).isEqualTo(AstockRuleCode.D1_GROSS_MARGIN_DECLINE);
+        assertThat(admission.failedDetail()).contains("6.05");
+    }
+
+    @Test
+    @DisplayName("ST 股一律排除（E1）")
+    void stIsRejected() {
+        AstockAdmission admission = engine.evaluate("002884", "*ST凌霄", LocalDate.of(2026, 4, 30),
+                AstockTestSupport.lingxiaoPeriods(false), AstockTestSupport.lingxiaoDividends(), LIST_DATE);
+
+        assertThat(admission.failedCode()).isEqualTo(AstockRuleCode.E1_ST_STATUS);
+    }
+
+    @Test
+    @DisplayName("上市不足 5 年排除（E3）")
+    void newlyListedIsRejected() {
+        AstockAdmission admission = engine.evaluate("002884", "凌霄泵业", LocalDate.of(2026, 4, 30),
+                AstockTestSupport.lingxiaoPeriods(false), AstockTestSupport.lingxiaoDividends(),
+                LocalDate.of(2023, 1, 1));
+
+        assertThat(admission.failedCode()).isEqualTo(AstockRuleCode.E3_LISTED_YEARS);
+    }
+
+    @Test
+    @DisplayName("靠高送转充数（现金占比 50%）排除（A4）")
+    void highBonusShareIsRejected() {
+        List<AstockDividend> dividends = AstockTestSupport.lingxiaoDividends();
+        // 2025 年改成「10 派 10 元 + 10 转 10 股」：现金占比 = 1.0 / (1.0 + 1.0) = 50%
+        dividends.removeIf(d -> d.getReportYear() == 2025);
+        dividends.add(AstockTestSupport.dividend(2025, 1.00, 10, 1.27));
+
+        AstockAdmission admission = engine.evaluate("002884", "凌霄泵业", LocalDate.of(2026, 4, 30),
+                AstockTestSupport.lingxiaoPeriods(false), dividends, LIST_DATE);
+
+        assertThat(admission.failedCode()).isEqualTo(AstockRuleCode.A4_CASH_SHARE);
+    }
+
+    @Test
+    @DisplayName("DPS 下调 10% 排除（A2）")
+    void dpsCutIsRejected() {
+        List<AstockDividend> dividends = AstockTestSupport.lingxiaoDividends();
+        dividends.removeIf(d -> d.getReportYear() == 2025);
+        dividends.add(AstockTestSupport.dividend(2025, 0.90, 0, 1.27));
+
+        AstockAdmission admission = engine.evaluate("002884", "凌霄泵业", LocalDate.of(2026, 4, 30),
+                AstockTestSupport.lingxiaoPeriods(false), dividends, LIST_DATE);
+
+        assertThat(admission.failedCode()).isEqualTo(AstockRuleCode.A2_DPS_CHANGE);
+    }
+
+    @Test
+    @DisplayName("完全没有分红记录：A1 不通过（缺数据=不通过）")
+    void missingDividendIsRejected() {
+        AstockAdmission admission = engine.evaluate("002884", "凌霄泵业", LocalDate.of(2026, 4, 30),
+                AstockTestSupport.lingxiaoPeriods(false), List.of(), LIST_DATE);
+
+        assertThat(admission.failedCode()).isEqualTo(AstockRuleCode.A1_DIVIDEND_STREAK);
+    }
+
+    @Test
+    @DisplayName("净利润同比连续 2 期低于 −15%：D2 失效")
+    void twoConsecutiveProfitDropsFail() {
+        List<AstockFinancial> periods = new ArrayList<>(AstockTestSupport.lingxiaoPeriods(true));
+        // 2025 年报与 2026Q3 两期同比都低于 −15%；同时把毛利率拉平，隔离出 D2 这一条
+        for (AstockFinancial period : periods) {
+            int year = period.getReportPeriod().getYear();
+            if (year == 2025 || (year == 2026 && period.getReportPeriod().getMonthValue() == 9)) {
+                period.setNetProfitYoy(AstockTestSupport.pct(-18));
+                period.setGrossMargin(AstockTestSupport.pct(37.00));
+            }
+        }
+
+        AstockAdmission admission = engine.evaluate("002884", "凌霄泵业", LocalDate.of(2026, 11, 30),
+                periods, AstockTestSupport.lingxiaoDividends(), LIST_DATE);
+
+        assertThat(admission.failedCode()).isEqualTo(AstockRuleCode.D2_PROFIT_YOY);
+    }
+
+    @Test
+    @DisplayName("年报不足 5 期：B1 无法累计，判不通过")
+    void b1RequiresFiveAnnualReports() {
+        List<AstockFinancial> periods = new ArrayList<>();
+        for (int year = 2023; year <= 2025; year++) {
+            periods.add(AstockTestSupport.annual(year));
+        }
+
+        AstockAdmission admission = engine.evaluate("002884", "凌霄泵业", LocalDate.of(2026, 4, 30),
+                periods, AstockTestSupport.lingxiaoDividends(), LIST_DATE);
+
+        assertThat(admission.failedCode()).isEqualTo(AstockRuleCode.B1_OCF_TO_NP);
+    }
+
+    @Test
+    @DisplayName("E4/E5 标「未核验」但不阻断结论")
+    void uncheckedRulesDoNotBlock() {
+        AstockAdmission admission = engine.evaluate("002884", "凌霄泵业", LocalDate.of(2026, 4, 30),
+                AstockTestSupport.lingxiaoPeriods(false), AstockTestSupport.lingxiaoDividends(), LIST_DATE);
+
+        assertThat(admission.pass()).isTrue();
+        assertThat(admission.unchecked())
+                .extracting(AstockRuleOutcome::code)
+                .contains(AstockRuleCode.E4_PLEDGE_RATIO, AstockRuleCode.E5_INVESTIGATION);
+        assertThat(admission.unchecked()).allMatch(o -> o.status() == AstockRuleOutcome.Status.UNCHECKED);
+    }
+
+    @Test
+    @DisplayName("回测不看未来数据：2025 年报口径不能用 2026Q3 的数据")
+    void respectsAsOfDate() {
+        // 基准日 2026-04-30 时，2026 三季报还没披露，不该参与判定
+        AstockAdmission admission = engine.evaluate("002884", "凌霄泵业", LocalDate.of(2026, 4, 30),
+                AstockTestSupport.lingxiaoPeriods(true), AstockTestSupport.lingxiaoDividends(), LIST_DATE);
+
+        assertThat(admission.pass())
+                .as("基准日之前的 2026Q3 数据必须被过滤掉，否则会提前判出池")
+                .isTrue();
+    }
+
+    @Test
+    @DisplayName("阈值可配置：把毛利率下滑上限放宽到 10pct，凌霄 2026Q3 就不出池")
+    void thresholdsAreConfigurable() {
+        AstockProperties.Rules base = AstockTestSupport.rules();
+        AstockProperties.Rules loose = new AstockProperties.Rules(base.dividendStreakYears(), base.dpsChangeMin(),
+                base.payoutMin(), base.payoutMax(), base.cashShareMin(), base.dividendToFcfMax(),
+                base.payoutChangeMax(), base.ocfToNp5yMin(), base.deductedRatioMin(), base.receivablesGapMax(),
+                base.inventoryGapMax(), base.goodwillRatioMax(), base.debtToEbitdaMax(), base.debtRatioMax(),
+                base.listedYearsMin(), 10, base.grossMarginDeclineYears(), base.profitYoyFail(),
+                base.profitYoyFailPeriods(), base.ocfToNpFail(), base.ocfToNpFailPeriods(), base.roeTrendMin(),
+                base.roeTrendYears());
+        AstockRuleEngine looseEngine = new AstockRuleEngine(new AstockProperties(true, false, "11:30", "12:00",
+                5.0, 4.7, 30, 300, 3, 400, loose));
+
+        AstockAdmission admission = looseEngine.evaluate("002884", "凌霄泵业", LocalDate.of(2026, 11, 30),
+                AstockTestSupport.lingxiaoPeriods(true), AstockTestSupport.lingxiaoDividends(), LIST_DATE);
+
+        assertThat(admission.pass()).isTrue();
+    }
+
+    /** 取出所有不通过的规则码（断言用）。 */
+    private static List<AstockRuleCode> failedCodes(AstockAdmission admission) {
+        return admission.outcomes().stream()
+                .filter(AstockRuleOutcome::failed)
+                .map(AstockRuleOutcome::code)
+                .toList();
+    }
+}
