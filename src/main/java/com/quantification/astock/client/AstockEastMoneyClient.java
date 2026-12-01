@@ -66,6 +66,20 @@ public class AstockEastMoneyClient {
     /** 上证指数 secid（1 = 沪市）。 */
     private static final String SH_INDEX_SECID = "1.000001";
 
+    /**
+     * 行情入口候选（按优先级）。东财会按出口 IP / 时段把请求 302 到不同节点，
+     * 而且不同节点可用性不一样：2026-12-01 在 Mac 上实测
+     * push2(https)=302 → push2delay、push2(http)=502、82.push2(http)=200。
+     *
+     * <p>所以这里做"入口降级"：先试上次成功的入口，再按顺序试其它入口，
+     * 谁能用就记住谁。硬编码单一入口是撑不住的，这类 CDN 调度随时会变。
+     */
+    private static final String[] QUOTE_ENTRY_POINTS = {
+            "http://82.push2.eastmoney.com",
+            "https://push2delay.eastmoney.com",
+            "https://push2.eastmoney.com"
+    };
+
     /** 上市日期格式（yyyyMMdd）。 */
     private static final DateTimeFormatter COMPACT_DATE_FMT = DateTimeFormatter.ofPattern("yyyyMMdd");
 
@@ -83,6 +97,9 @@ public class AstockEastMoneyClient {
 
     /** 上一次请求时间（毫秒），用于节流。 */
     private long lastRequestAt;
+
+    /** 上次成功的行情入口（进程内记忆，省掉每页都试错）。 */
+    private volatile String quoteEntryPoint;
 
     /**
      * @param properties       模块参数（取节流间隔与重试次数）
@@ -119,13 +136,13 @@ public class AstockEastMoneyClient {
         List<QuoteSnapshot> all = new ArrayList<>();
         int total = -1;
         for (int page = 1; page <= 200; page++) {
-            String url = "https://push2.eastmoney.com/api/qt/clist/get"
+            String path = "/api/qt/clist/get"
                     + "?pn=" + page
                     + "&pz=" + QUOTE_PAGE_SIZE
                     + "&po=0&np=1&fltt=2&invt=2&fid=f12"
                     + "&fs=" + MARKET_FILTER
                     + "&fields=f2,f5,f6,f12,f14,f20,f26";
-            JsonNode root = getJson(url);
+            JsonNode root = getQuoteJson(path);
             JsonNode data = root.path("data");
             if (data.isMissingNode() || data.isNull()) {
                 break;
@@ -350,6 +367,42 @@ public class AstockEastMoneyClient {
     // ------------------------------------------------------------------
     // 内部：HTTP
     // ------------------------------------------------------------------
+
+    /**
+     * 请求行情接口，失败时自动换入口（见 {@link #QUOTE_ENTRY_POINTS}）。
+     *
+     * <p>记住上次成功的入口，正常情况只走一个；只有它挂了才会逐个试其它入口。
+     * 任何一个入口成功就直接返回，避免"一页失败整轮重来"。
+     *
+     * @param pathAndQuery 路径 + 查询串（以 / 开头）
+     * @return 解析好的 JSON
+     * @throws AstockDataException 所有入口都失败
+     */
+    private JsonNode getQuoteJson(String pathAndQuery) {
+        List<String> candidates = new ArrayList<>();
+        if (quoteEntryPoint != null) {
+            candidates.add(quoteEntryPoint);
+        }
+        for (String entry : QUOTE_ENTRY_POINTS) {
+            if (!candidates.contains(entry)) {
+                candidates.add(entry);
+            }
+        }
+        AstockDataException last = null;
+        for (String entry : candidates) {
+            try {
+                JsonNode node = getJson(entry + pathAndQuery);
+                if (!entry.equals(quoteEntryPoint)) {
+                    log.info("行情入口切换为 {}（其余入口不可用）", entry);
+                    quoteEntryPoint = entry;
+                }
+                return node;
+            } catch (AstockDataException e) {
+                last = e;
+            }
+        }
+        throw last == null ? new AstockDataException("行情接口无可用入口") : last;
+    }
 
     /** 发送 GET 并解析 JSON，带节流与退避重试。 */
     private JsonNode getJson(String url) {
