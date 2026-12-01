@@ -88,12 +88,23 @@ public class AstockRuleEngine {
         List<AstockRuleOutcome> outcomes = new ArrayList<>();
 
         // ---------------- A 分红 ----------------
+        // A1 连续现金分红年数：除了"连续够长"，还要求最近两个年度真的派过现 ——
+        // 否则一家 2022 年就停发的公司，会把 2018-2022 连续 5 年当成"通过"，
+        // 再配上几年前的 DPS 算出的假高股息，就会变成假入池（实测踩过：振东制药/万科）。
         int streak = AstockDividendMath.consecutiveCashYears(byYear, asOfYear, lossYears);
-        outcomes.add(streak >= rules.dividendStreakYears()
-                ? AstockRuleOutcome.pass(AstockRuleCode.A1_DIVIDEND_STREAK,
-                        streak + " 年连续现金分红（阈值 ≥" + rules.dividendStreakYears() + "）")
-                : AstockRuleOutcome.fail(AstockRuleCode.A1_DIVIDEND_STREAK,
-                        "连续现金分红仅 " + streak + " 年（阈值 ≥" + rules.dividendStreakYears() + "）"));
+        boolean paidRecently = byYear.entrySet().stream()
+                .anyMatch(e -> e.getKey() >= asOfYear - 2 && e.getValue().implemented()
+                        && e.getValue().dps().signum() > 0);
+        if (!paidRecently) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.A1_DIVIDEND_STREAK,
+                    "最近两个年度（" + (asOfYear - 2) + "~" + asOfYear + "）均未派现，视为已停止分红"));
+        } else {
+            outcomes.add(streak >= rules.dividendStreakYears()
+                    ? AstockRuleOutcome.pass(AstockRuleCode.A1_DIVIDEND_STREAK,
+                            streak + " 年连续现金分红（阈值 ≥" + rules.dividendStreakYears() + "）")
+                    : AstockRuleOutcome.fail(AstockRuleCode.A1_DIVIDEND_STREAK,
+                            "连续现金分红仅 " + streak + " 年（阈值 ≥" + rules.dividendStreakYears() + "）"));
+        }
 
         AstockDividendMath.dpsChangePct(byYear, asOfYear, 3)
                 .ifPresentOrElse(change -> outcomes.add(

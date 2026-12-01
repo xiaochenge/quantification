@@ -71,9 +71,40 @@ class AstockDividendMathTest {
 
         Map<Integer, YearDividend> byYear = AstockDividendMath.byYear(List.of(implemented, pending));
 
-        assertThat(AstockDividendMath.latestFullYear(byYear, 2027))
+        assertThat(AstockDividendMath.latestFullYear(byYear, LocalDate.of(2027, 1, 15), 15))
                 .get()
                 .satisfies(year -> assertThat(year.dps()).isEqualByComparingTo("1.00"));
+    }
+
+    @Test
+    @DisplayName("停发多年的旧分红不算当前股息率（万科/振东制药踩过的坑）")
+    void staleDividendIsExcluded() {
+        // 2021 年度方案（10 派 27 元），2022-05 除权，之后不再派现
+        AstockDividend old = AstockTestSupport.dividend(2021, 2.70, 0, 0.50);
+        old.setExDate(LocalDate.of(2022, 5, 9));
+        old.setImplementedAt(LocalDateTime.of(2022, 5, 9, 0, 0));
+
+        Map<Integer, YearDividend> byYear = AstockDividendMath.byYear(List.of(old));
+
+        // 2026-12 再看：距除权 4 年多，早就超出 15 个月窗口 → 视为当前不派现
+        assertThat(AstockDividendMath.latestFullYear(byYear, LocalDate.of(2026, 12, 1), 15)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("正常公司：新一年度分红实施后，旧年度自然被替换")
+    void freshYearReplacesOldOne() {
+        AstockDividend y2024 = AstockTestSupport.dividend(2024, 1.00, 0, 1.24);
+        y2024.setExDate(LocalDate.of(2025, 5, 19));
+        y2024.setImplementedAt(LocalDateTime.of(2025, 5, 19, 0, 0));
+        AstockDividend y2025 = AstockTestSupport.dividend(2025, 1.00, 0, 1.27);
+        y2025.setExDate(LocalDate.of(2026, 5, 18));
+        y2025.setImplementedAt(LocalDateTime.of(2026, 5, 18, 0, 0));
+
+        Map<Integer, YearDividend> byYear = AstockDividendMath.byYear(List.of(y2024, y2025));
+
+        assertThat(AstockDividendMath.latestFullYear(byYear, LocalDate.of(2026, 12, 1), 15))
+                .get()
+                .satisfies(year -> assertThat(year.year()).isEqualTo(2025));
     }
 
     @Test

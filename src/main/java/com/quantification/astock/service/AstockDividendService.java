@@ -84,15 +84,16 @@ public class AstockDividendService {
     }
 
     /**
-     * 批量算每只股票的 LF 口径 DPS（最近一个完整会计年度、已实施的现金分红）。
+     * 批量算每只股票的 LF 口径 DPS（最近一个完整会计年度、已实施、且不太旧的现金分红）。
      *
-     * @param asOfYear  当前会计年度（比它小的年度才算"完整"）
-     * @param yearsBack 往前看几年（建议 5：连续分红年数要看 5 年）
-     * @return 股票代码 → DPS（元/股）；没有可用的已实施分红则不在 Map 里
+     * @param asOf         评估基准日（决定"最近完整年度"与新鲜度窗口）
+     * @param yearsBack    往前看几年（建议 5：连续分红年数要看 5 年）
+     * @param maxAgeMonths 分红新鲜度上限（月）：超过这个窗口的旧分红不当作当前股息率
+     * @return 股票代码 → DPS（元/股）；没有可用分红的股票不在 Map 里（= 当前不派现）
      */
-    public Map<String, BigDecimal> lfDpsMap(int asOfYear, int yearsBack) {
+    public Map<String, BigDecimal> lfDpsMap(LocalDate asOf, int yearsBack, int maxAgeMonths) {
         Map<String, List<AstockDividend>> byStock = new HashMap<>();
-        for (int year = asOfYear - yearsBack; year <= asOfYear; year++) {
+        for (int year = asOf.getYear() - yearsBack; year <= asOf.getYear(); year++) {
             for (AstockDividend row : dividendMapper.findByReportYear(year)) {
                 byStock.computeIfAbsent(row.getStockCode(), k -> new ArrayList<>()).add(row);
             }
@@ -100,7 +101,7 @@ public class AstockDividendService {
         Map<String, BigDecimal> result = new HashMap<>();
         for (Map.Entry<String, List<AstockDividend>> entry : byStock.entrySet()) {
             Map<Integer, YearDividend> byYear = AstockDividendMath.byYear(entry.getValue());
-            AstockDividendMath.latestFullYear(byYear, asOfYear)
+            AstockDividendMath.latestFullYear(byYear, asOf, maxAgeMonths)
                     .map(YearDividend::dps)
                     .filter(dps -> dps.signum() > 0)
                     .ifPresent(dps -> result.put(entry.getKey(), dps));

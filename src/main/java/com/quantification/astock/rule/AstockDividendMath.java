@@ -3,6 +3,7 @@ package com.quantification.astock.rule;
 import com.quantification.astock.entity.AstockDividend;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.LocalDate;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -44,6 +45,7 @@ public final class AstockDividendMath {
      * @param cashSharePct    现金分红占利润分配比例（%）
      * @param implemented     是否有<b>已实施</b>的年报方案（LF 口径必须要求这一条）
      * @param hasAnnual       该年度是否已有年报方案（含未实施），用于"分红下调"判断
+     * @param exDate          已实施年报方案的除权除息日；用来判断这笔分红是不是"太旧了"
      */
     public record YearDividend(int year,
                                BigDecimal dps,
@@ -53,7 +55,8 @@ public final class AstockDividendMath {
                                BigDecimal payoutPct,
                                BigDecimal cashSharePct,
                                boolean implemented,
-                               boolean hasAnnual) {
+                               boolean hasAnnual,
+                               LocalDate exDate) {
     }
 
     /**
@@ -69,6 +72,7 @@ public final class AstockDividendMath {
         Map<Integer, BigDecimal> epsByYear = new HashMap<>();
         Map<Integer, Boolean> annualImplemented = new HashMap<>();
         Set<Integer> annualYears = new HashSet<>();
+        Map<Integer, LocalDate> annualExDate = new HashMap<>();
 
         for (AstockDividend row : rows) {
             if (row.getReportYear() == null) {
@@ -90,6 +94,11 @@ public final class AstockDividendMath {
                     epsByYear.put(year, row.getEps());
                 }
                 annualImplemented.put(year, implemented);
+                if (implemented && row.getExDate() != null) {
+                    // 同一会计年度可能有多条（年度+中期），取最晚的除权日作为"这笔分红什么时候到手"
+                    annualExDate.merge(year, row.getExDate(),
+                            (a, b) -> a.isAfter(b) ? a : b);
+                }
             }
         }
 
@@ -110,23 +119,37 @@ public final class AstockDividendMath {
             }
             result.put(year, new YearDividend(year, dps, dpsAll.getOrDefault(year, dps), bonus10, eps,
                     payout, cashShare, Boolean.TRUE.equals(annualImplemented.get(year)),
-                    annualYears.contains(year)));
+                    annualYears.contains(year), annualExDate.get(year)));
         }
         return result;
     }
 
     /**
-     * LF 口径 DPS：最近一个<b>完整会计年度、已实施</b>的现金分红（设计 2.1）。
+     * LF 口径 DPS：最近一个「完整会计年度、已实施、且不太旧」的现金分红（设计 2.1）。
      *
-     * @param byYear 年度汇总
-     * @param asOfYear 当前会计年度（例如 2026 年运行时传 2026）
-     * @return DPS；找不到已实施的年报方案时返回空
+     * <p><b>为什么要"不太旧"</b>：如果只取"最近一个已实施的年度"而不设上限，
+     * 一家停发多年的公司会一直拿几年前的 DPS 去除今天更低的股价。
+     * 实测踩过（2026-12-01 首轮真实运行）：
+     * 振东制药用的是 2021 年度（2022-05 除权）的 2.8 元 → 算出 67% 股息率；
+     * 万科用的是 2022 年度（2023-08 除权）的 0.68 元 → 算出 21%。全是假的。
+     *
+     * <p>所以要求：该年度年报方案已实施，且<b>除权日距今不超过 maxAgeMonths 个月</b>。
+     * 年报通常次年 4~8 月实施，正常派息的公司在这个窗口里一定会有新的一笔；
+     * 超过窗口就说明"它已经没在派现了"，此时应视为当前没有分红，而不是翻旧账。
+     *
+     * @param byYear       年度汇总
+     * @param asOf         评估基准日
+     * @param maxAgeMonths 分红"新鲜度"上限（月），建议 15
+     * @return 最近一个可用年度；没有则返回空（调用方视为"当前没有分红"）
      */
-    public static Optional<YearDividend> latestFullYear(Map<Integer, YearDividend> byYear, int asOfYear) {
+    public static Optional<YearDividend> latestFullYear(Map<Integer, YearDividend> byYear, LocalDate asOf,
+                                                        int maxAgeMonths) {
+        LocalDate oldest = asOf.minusMonths(maxAgeMonths);
         return byYear.entrySet().stream()
-                .filter(e -> e.getKey() < asOfYear)
-                .filter(e -> e.getValue().implemented())
+                .filter(e -> e.getKey() < asOf.getYear())
                 .map(Map.Entry::getValue)
+                .filter(YearDividend::implemented)
+                .filter(year -> year.exDate() == null || !year.exDate().isBefore(oldest))
                 .max(java.util.Comparator.comparingInt(YearDividend::year));
     }
 

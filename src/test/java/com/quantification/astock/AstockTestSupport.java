@@ -29,7 +29,7 @@ public final class AstockTestSupport {
 
     /** 默认参数（与 application.yml 的 astock 段一致）。 */
     public static AstockProperties props() {
-        return new AstockProperties(true, false, "11:30", "12:00", 5.0, 4.7, 30, 300, 3, 400, rules());
+        return new AstockProperties(true, false, "11:30", "12:00", 5.0, 4.7, 30, 300, 3, 400, 15, rules());
     }
 
     /** 默认规则阈值。 */

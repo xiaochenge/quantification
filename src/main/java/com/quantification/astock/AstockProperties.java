@@ -20,6 +20,9 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  * @param requestIntervalMs         东财请求间隔（毫秒，300 ≈ 3 次/秒），必须节流，否则会被限流
  * @param maxRetries                单次请求失败的重试次数
  * @param maxFinancialFetchPerRun   单次运行最多拉多少只股票的财务（冷启动保护，防一轮跑几小时）
+ * @param dpsMaxAgeMonths           分红"新鲜度"上限（月，15）：超过这个窗口的旧分红不当作当前股息率。
+ *                                  不设上限会让停发多年的公司一直用几年前的 DPS 除今天的低价，
+ *                                  算出 20%~60% 的假高股息（2026-12-01 首轮真实运行踩过）
  * @param rules                     财务准入阈值（第 4 章 A~E 组）
  */
 @ConfigurationProperties(prefix = "astock")
@@ -34,6 +37,7 @@ public record AstockProperties(
         int requestIntervalMs,
         int maxRetries,
         int maxFinancialFetchPerRun,
+        int dpsMaxAgeMonths,
         Rules rules) {
 
     /**

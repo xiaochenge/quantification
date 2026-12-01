@@ -256,6 +256,8 @@ astock:
   request-interval-ms: 300          # 东财请求间隔（毫秒，约 3 次/秒），必须节流
   max-retries: 3                    # 单次请求失败重试次数
   max-financial-fetch-per-run: 400  # 单轮最多补拉多少只股票的财务（冷启动保护）
+  dps-max-age-months: 15            # 分红新鲜度上限（月）：超过窗口的旧分红不算当前股息率
+                                    #   —— 不设上限会让停发多年的公司用几年前 DPS 算出 20%~60% 假高股息
   connect-timeout-ms: 5000          # HTTP 连接超时（毫秒）；没有超时会把采集线程挂死
   # 财务准入阈值（设计第 4 章 A~E 组，以凌霄泵业 002884 标定）
   rules:

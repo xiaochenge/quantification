@@ -170,9 +170,10 @@ public class AstockDailyJob {
         int year = today.getYear();
         long startedAt = System.currentTimeMillis();
 
-        // 3) 分红（按年度批量，一次几十页）+ LF DPS
+        // 3) 分红（按年度批量，一次几十页）+ LF DPS（含"分红太旧"过滤，防停发多年公司算出假高股息）
         dividendService.syncRecentYears(year, DIVIDEND_YEARS_BACK);
-        Map<String, BigDecimal> lfDps = dividendService.lfDpsMap(year, DIVIDEND_YEARS_BACK);
+        Map<String, BigDecimal> lfDps = dividendService.lfDpsMap(today, DIVIDEND_YEARS_BACK,
+                properties.dpsMaxAgeMonths());
 
         // 4) 行情 + 股息率
         quoteService.refresh(today, lfDps);

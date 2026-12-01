@@ -51,6 +51,7 @@ class AstockPropertiesBindingTest {
         assertThat(props.mailTopN()).isEqualTo(30);
         assertThat(props.requestIntervalMs()).isEqualTo(300);
         assertThat(props.maxFinancialFetchPerRun()).isEqualTo(400);
+        assertThat(props.dpsMaxAgeMonths()).as("分红新鲜度窗口，防停发公司的假高股息").isEqualTo(15);
 
         AstockProperties.Rules rules = props.rules();
         assertThat(rules).as("astock.rules 没绑上，启动会直接失败").isNotNull();

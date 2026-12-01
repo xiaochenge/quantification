@@ -142,6 +142,21 @@ class AstockRuleEngineTest {
     }
 
     @Test
+    @DisplayName("停发多年（最近两个年度都没派现）：A1 不通过，历史连续 5 年也救不回来")
+    void stoppedPayingIsRejected() {
+        List<AstockDividend> stopped = new ArrayList<>();
+        for (int year = 2018; year <= 2022; year++) {
+            stopped.add(AstockTestSupport.dividend(year, 1.00, 0, 1.20));
+        }
+
+        AstockAdmission admission = engine.evaluate("000002", "万科A", LocalDate.of(2026, 12, 1),
+                AstockTestSupport.lingxiaoPeriods(false), stopped, LIST_DATE);
+
+        assertThat(admission.failedCode()).isEqualTo(AstockRuleCode.A1_DIVIDEND_STREAK);
+        assertThat(admission.failedDetail()).contains("均未派现");
+    }
+
+    @Test
     @DisplayName("E4/E5 标「未核验」但不阻断结论")
     void uncheckedRulesDoNotBlock() {
         AstockAdmission admission = engine.evaluate("002884", "凌霄泵业", LocalDate.of(2026, 4, 30),
@@ -178,7 +193,7 @@ class AstockRuleEngineTest {
                 base.profitYoyFailPeriods(), base.ocfToNpFail(), base.ocfToNpFailPeriods(), base.roeTrendMin(),
                 base.roeTrendYears());
         AstockRuleEngine looseEngine = new AstockRuleEngine(new AstockProperties(true, false, "11:30", "12:00",
-                5.0, 4.7, 30, 300, 3, 400, loose));
+                5.0, 4.7, 30, 300, 3, 400, 15, loose));
 
         AstockAdmission admission = looseEngine.evaluate("002884", "凌霄泵业", LocalDate.of(2026, 11, 30),
                 AstockTestSupport.lingxiaoPeriods(true), AstockTestSupport.lingxiaoDividends(), LIST_DATE);
