@@ -1,5 +1,7 @@
 package com.quantification.astock;
 
+import org.springframework.boot.context.properties.ConfigurationProperties;
+
 /**
  * A 股投资池模块的可调参数（前缀 {@code astock}，见 application.yml）。
  *
@@ -20,6 +22,7 @@ package com.quantification.astock;
  * @param maxFinancialFetchPerRun   单次运行最多拉多少只股票的财务（冷启动保护，防一轮跑几小时）
  * @param rules                     财务准入阈值（第 4 章 A~E 组）
  */
+@ConfigurationProperties(prefix = "astock")
 public record AstockProperties(
         boolean enabled,
         boolean dryRun,

@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
 import org.springframework.boot.env.YamlPropertySourceLoader;
@@ -31,6 +32,12 @@ class AstockPropertiesBindingTest {
         List<PropertySource<?>> sources = new ArrayList<>(new YamlPropertySourceLoader()
                 .load("application.yml", new ClassPathResource("application.yml")));
         Binder binder = new Binder(ConfigurationPropertySources.from(sources));
+
+        // 回归：record 必须标 @ConfigurationProperties，否则 @EnableConfigurationProperties 启动即失败
+        // （2026-12-01 部署踩过：只写了 @EnableConfigurationProperties、漏了注解，应用直接起不来）
+        assertThat(AstockProperties.class.getAnnotation(ConfigurationProperties.class))
+                .as("AstockProperties 缺少 @ConfigurationProperties 注解，启动会失败")
+                .isNotNull();
 
         AstockProperties props = binder.bind("astock", AstockProperties.class)
                 .orElseThrow(() -> new AssertionError("application.yml 里没有可用的 astock 段"));
