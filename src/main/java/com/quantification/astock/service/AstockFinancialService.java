@@ -38,6 +38,9 @@ public class AstockFinancialService {
     /** 缓存超过这么多天就认为可能有新报告期，需要重拉（季报 4/8/10 月底披露）。 */
     private static final int STALE_DAYS = 100;
 
+    /** 一条完整财务序列至少该有的报告期数（约 5 年年报 + 若干季报）；低于它视为数据不完整。 */
+    private static final int MIN_PERIODS = 10;
+
     /** 财务数据访问。 */
     private final AstockFinancialMapper financialMapper;
 
@@ -78,12 +81,22 @@ public class AstockFinancialService {
     /**
      * 判断缓存是否需要刷新。
      *
+     * <p>两个条件任一满足就刷：
+     * <ul>
+     *   <li>最新报告期距今超过 {@link #STALE_DAYS} 天（新财报要披露了）；</li>
+     *   <li>报告期条数少于 {@link #MIN_PERIODS}（数据不完整 —— 2026-12-01 踩过：
+     *       指标接口只取了年报窗口的 2 期，B1"5 年累计"永远失败，全市场零入池）。</li>
+     * </ul>
+     *
      * @param cached 已缓存的报告期（报告期倒序），可为空
      * @param today  今天
      * @return true = 需要重新拉取
      */
     public boolean needsRefresh(List<AstockFinancial> cached, LocalDate today) {
         if (cached == null || cached.isEmpty()) {
+            return true;
+        }
+        if (cached.size() < MIN_PERIODS) {
             return true;
         }
         LocalDate latest = cached.get(0).getReportPeriod();

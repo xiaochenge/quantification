@@ -224,15 +224,43 @@ public class AstockEastMoneyClient {
     // ------------------------------------------------------------------
 
     /**
-     * 拉一只股票的全部报告期主要指标（接口一次返回 100+ 期，足够做 5 年趋势）。
+     * 拉一只股票的主要指标（合并两个窗口）。
+     *
+     * <p><b>为什么是两个窗口</b>：F10 这个接口虽然返回 {@code pages}，但 page/pageNumber/pageSize
+     * 参数一律**无效**（实测：传什么都没变），每种 {@code type} 只给一页 9 行：
+     * <ul>
+     *   <li>{@code type=0}：按报告期，最近 9 个季度（覆盖最新一期与"连续 2 期"判断）；</li>
+     *   <li>{@code type=1}：按年度，最近 9 个年报（B1 要 5 年、D1/D4 要 3 年）。</li>
+     * </ul>
+     * 2026-12-01 部署踩过：只取 type=0 时，年报最多 2 期，B1 永远报"年报不足 5 期"，
+     * 结果全市场一只都进不了池。所以必须两个窗口都拉，再按报告期去重。
      *
      * @param stockCode 6 位代码
-     * @return 指标行（按报告期倒序，接口原样）
+     * @return 指标行（按报告期倒序）
      * @throws AstockDataException 拉取失败或返回体异常
      */
     public List<IndicatorRow> fetchIndicators(String stockCode) {
+        List<IndicatorRow> rows = new ArrayList<>();
+        rows.addAll(fetchIndicators(stockCode, 0));
+        rows.addAll(fetchIndicators(stockCode, 1));
+        // 同一报告期只留一条（type=0 与 type=1 在年报上会重叠）
+        java.util.Map<LocalDate, IndicatorRow> byPeriod = new java.util.LinkedHashMap<>();
+        rows.stream()
+                .sorted(java.util.Comparator.comparing(IndicatorRow::reportPeriod).reversed())
+                .forEach(row -> byPeriod.putIfAbsent(row.reportPeriod(), row));
+        return new ArrayList<>(byPeriod.values());
+    }
+
+    /**
+     * 拉某一个窗口的主要指标。
+     *
+     * @param stockCode 6 位代码
+     * @param type      0 = 按报告期（近 9 个季度），1 = 按年度（近 9 个年报）
+     * @return 指标行
+     */
+    private List<IndicatorRow> fetchIndicators(String stockCode, int type) {
         String url = "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/ZYZBAjaxNew"
-                + "?type=0&code=" + toSecuCode(stockCode);
+                + "?type=" + type + "&code=" + toSecuCode(stockCode);
         JsonNode root = getJson(url);
         JsonNode data = root.path("data");
         List<IndicatorRow> rows = new ArrayList<>();
