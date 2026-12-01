@@ -113,15 +113,24 @@ public class AstockDailyJob {
     /**
      * 手工触发一轮（运维/上线验证用，对应 {@code POST /api/admin/astock/run}）。
      *
-     * <p>与定时触发共用同一把 {@code running} 锁：定时与手工不会叠跑，
-     * 也保证同一时间只有一条流水线在写库。
-     *
-     * <p><b>注意</b>：跑过之后当天就不会再自动推（幂等键是"日期 + 12:00"）。
-     * 建议在 <b>11:30 之后</b>手工触发，这样用的就是上午收盘价。
-     *
      * @return true = 已入队；false = 未启用或已有一轮在跑
      */
     public boolean triggerNow() {
+        return triggerNow(false);
+    }
+
+    /**
+     * 手工触发一轮。
+     *
+     * <p><b>force 的用途</b>：当天已经推送过时，正常重跑会被幂等拦掉（设计 6.3 要求的）。
+     * 但运维场景常需要"补数据但不重复发信" —— 比如修了采集 bug、想马上把财务补正。
+     * 所以 force=true 只跳过"今天已推过"这个早退，**发信仍然由推送层自己幂等**：
+     * 当天推过就不再发第二封，只把行情/财务/事件补正。
+     *
+     * @param force true = 即使今天已推送过也继续跑（不发第二封邮件）
+     * @return true = 已入队；false = 未启用或已有一轮在跑
+     */
+    public boolean triggerNow(boolean force) {
         if (!properties.enabled()) {
             log.info("A股任务未启用（astock.enabled=false），不触发");
             return false;
@@ -132,7 +141,7 @@ public class AstockDailyJob {
         }
         astockExecutor.submit(() -> {
             try {
-                runOnce(LocalDate.now(ZONE));
+                runOnce(LocalDate.now(ZONE), force);
             } catch (Exception e) {
                 // 隔离红线：A股的失败绝不能把交易主程序拖下水
                 log.error("A股每日任务失败（不影响交易主程序）：{}", e.getMessage(), e);
@@ -150,6 +159,17 @@ public class AstockDailyJob {
      * @return 本轮摘要
      */
     public Summary runOnce(LocalDate today) {
+        return runOnce(today, false);
+    }
+
+    /**
+     * 执行一轮完整流水线。
+     *
+     * @param today 运行日（Asia/Shanghai）
+     * @param force true = 当天已推送过也继续跑（补数据，不发第二封）
+     * @return 本轮摘要
+     */
+    public Summary runOnce(LocalDate today, boolean force) {
         if (!properties.enabled()) {
             return new Summary(today, false, false, 0, "未启用");
         }
@@ -161,10 +181,13 @@ public class AstockDailyJob {
             return new Summary(today, false, false, 0, "非交易日");
         }
 
-        // 2) 幂等：同一天已经推过就不再折腾
-        if (pushLogMapper.countBatch(today, properties.pushTime()) > 0) {
+        // 2) 幂等：同一天已经推过就不再折腾（force=true 时只补数据，发信仍由推送层拦）
+        if (!force && pushLogMapper.countBatch(today, properties.pushTime()) > 0) {
             log.info("A股任务：{} 已经推送过，跳过", today);
             return new Summary(today, true, false, 0, "今天已推过");
+        }
+        if (force && pushLogMapper.countBatch(today, properties.pushTime()) > 0) {
+            log.info("A股任务：{} 今天已推过，本次为强制补数据（不会重复发信）", today);
         }
 
         int year = today.getYear();
@@ -272,7 +295,8 @@ public class AstockDailyJob {
             AstockPushService.PushResult result = pushService.push(today, unconfirmed,
                     new ArrayList<>(quoteByCode.values()), anomalies);
             summary = new Summary(today, true, result.sent(), created,
-                    result.skipped() ? "今天已推过" : (result.sent() ? "已推送" : "推送未成功"));
+                    result.skipped() ? "只补数据（今天已推过，未重复发信）"
+                            : (result.sent() ? "已推送" : "推送未成功"));
         }
         long cost = System.currentTimeMillis() - startedAt;
         log.info("A股任务完成：{} 评估 {} 只、新增事件 {} 条、耗时 {} ms", today, evaluated.size(), created, cost);

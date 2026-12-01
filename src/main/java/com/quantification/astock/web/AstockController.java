@@ -62,19 +62,21 @@ public class AstockController {
     /**
      * 手工跑一轮（运维/上线验证用）。
      *
-     * <p>异步执行、立即返回：一轮要拉全市场行情 + 分红 + 候选财务，可能跑几分钟，
+     * <p>异步执行、立即返回：一轮要拉全市场行情 + 分红 + 候选财务，可能跑几分钟到几十分钟，
      * 同步 HTTP 会超时。跑完刷新「全市场扫描」与「投资池与确认」就能看到结果。
      *
-     * <p><b>幂等提醒</b>：跑过之后当天不会再自动推（幂等键是"日期 + 12:00"），
-     * 所以建议 11:30 之后再手工触发，用的才是上午收盘价。
+     * <p><b>幂等</b>：当天已经推过时，默认跳过（设计 6.3）；传 {@code force=true}
+     * 则只补数据、<b>不会重复发信</b>（发信仍由推送层自己拦）。
      *
+     * @param force true = 今天已推送过也继续跑（补数据，不发第二封）
      * @return accepted=true 表示已入队；false 表示已有一轮在跑或模块未启用
      */
     @PostMapping("/run")
-    public Map<String, Object> run() {
-        boolean accepted = dailyJob.triggerNow();
+    public Map<String, Object> run(@RequestParam(defaultValue = "false") boolean force) {
+        boolean accepted = dailyJob.triggerNow(force);
         return Map.of(
                 "accepted", accepted,
+                "force", force,
                 "note", accepted
                         ? "已入队，约 2~10 分钟（首轮要给候选股补财务）；之后刷新页面看结果"
                         : "未受理：上一轮还在跑，或 astock.enabled=false");
