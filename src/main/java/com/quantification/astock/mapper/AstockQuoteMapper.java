@@ -120,6 +120,22 @@ public interface AstockQuoteMapper {
     List<AstockQuote> findDaily(@Param("tradeDate") LocalDate tradeDate, @Param("priceTime") String priceTime);
 
     /**
+     * 查某只股票最近一条 11:30 行情（"为什么没进池"诊断用）。
+     *
+     * @param stockCode 股票代码
+     * @return 行情；没有返回 null
+     */
+    @Select("""
+            SELECT id, stock_code, stock_name, trade_date, price_time, close, volume, amount, total_market_cap,
+                   list_date, is_st, dps_used, dividend_yield, in_pool, created_at
+            FROM astock_quote
+            WHERE stock_code = #{stockCode} AND price_time = '11:30'
+            ORDER BY trade_date DESC
+            LIMIT 1
+            """)
+    AstockQuote findLatest1130(@Param("stockCode") String stockCode);
+
+    /**
      * 查最近一个有行情的交易日（后台"全市场扫描"默认看最近一天）。
      *
      * @param priceTime 价格时点

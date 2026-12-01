@@ -4,6 +4,7 @@ import com.quantification.astock.entity.AstockPoolEvent;
 import com.quantification.astock.entity.AstockPushLog;
 import com.quantification.astock.job.AstockDailyJob;
 import com.quantification.astock.mapper.AstockPushLogMapper;
+import com.quantification.astock.service.AstockAdmissionService;
 import com.quantification.astock.service.AstockPoolService;
 import com.quantification.astock.service.AstockQuoteService;
 import java.time.LocalDate;
@@ -42,14 +43,19 @@ public class AstockController {
     /** 每日任务（手工触发一轮，运维/上线验证用）。 */
     private final AstockDailyJob dailyJob;
 
+    /** 「为什么没进池」诊断（只读，用缓存数据跑规则）。 */
+    private final AstockAdmissionService admissionService;
+
     /** 推送记录（核对"当时推了什么"）。 */
     private final AstockPushLogMapper pushLogMapper;
 
     public AstockController(AstockPoolService poolService, AstockQuoteService quoteService,
-                            AstockDailyJob dailyJob, AstockPushLogMapper pushLogMapper) {
+                            AstockDailyJob dailyJob, AstockAdmissionService admissionService,
+                            AstockPushLogMapper pushLogMapper) {
         this.poolService = poolService;
         this.quoteService = quoteService;
         this.dailyJob = dailyJob;
+        this.admissionService = admissionService;
         this.pushLogMapper = pushLogMapper;
     }
 
@@ -72,6 +78,23 @@ public class AstockController {
                 "note", accepted
                         ? "已入队，约 2~10 分钟（首轮要给候选股补财务）；之后刷新页面看结果"
                         : "未受理：上一轮还在跑，或 astock.enabled=false");
+    }
+
+    /**
+     * 「为什么没进池」诊断：用库里已有的行情 + 分红 + 财务快照当场跑一遍 A~E 规则。
+     *
+     * <p>池子空的时候光看"入池 0 只"没有信息量。这个接口把每条规则的
+     * 通过/不通过/未核验摊开，回答"是股息率没到、还是财务哪条卡住了、还是压根没评估"。
+     *
+     * @param code 6 位股票代码
+     * @param date 基准日（yyyy-MM-dd）；不传 = 今天
+     * @return 诊断结果
+     */
+    @GetMapping("/admission")
+    public AstockAdmissionService.AdmissionView admission(@RequestParam String code,
+                                                          @RequestParam(required = false) String date) {
+        LocalDate asOf = date == null || date.isBlank() ? null : LocalDate.parse(date);
+        return admissionService.inspect(code, asOf);
     }
 
     /**
