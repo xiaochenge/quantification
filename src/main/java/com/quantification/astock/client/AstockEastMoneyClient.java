@@ -6,6 +6,7 @@ import com.quantification.astock.model.AstockRawRows.CashflowRow;
 import com.quantification.astock.model.AstockRawRows.DividendPlan;
 import com.quantification.astock.model.AstockRawRows.IndicatorRow;
 import com.quantification.astock.model.AstockRawRows.QuoteSnapshot;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.net.URI;
@@ -19,6 +20,7 @@ import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.zip.GZIPInputStream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -417,8 +419,8 @@ public class AstockEastMoneyClient {
                         .header("Referer", "https://quote.eastmoney.com/")
                         .GET()
                         .build();
-                HttpResponse<String> response =
-                        http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                HttpResponse<byte[]> response =
+                        http.send(request, HttpResponse.BodyHandlers.ofByteArray());
                 if (response.statusCode() >= 300 && response.statusCode() < 400) {
                     // 正常情况下 followRedirects 已经处理了；还走到这里说明是"绕圈"或缺少必要 Cookie，
                     // 把 Location 打出来，免得只看到一个干巴巴的 302。
@@ -429,7 +431,7 @@ public class AstockEastMoneyClient {
                 if (response.statusCode() != 200) {
                     throw new AstockDataException("HTTP " + response.statusCode() + "：" + shortUrl(url));
                 }
-                String body = response.body();
+                String body = decodeBody(response);
                 if (body == null || body.isBlank()) {
                     throw new AstockDataException("空响应：" + shortUrl(url));
                 }
@@ -458,9 +460,35 @@ public class AstockEastMoneyClient {
         throw last == null ? new AstockDataException("未知失败：" + shortUrl(url)) : last;
     }
 
+    /**
+     * 解码响应体：东财某些接口会返回 gzip 压缩（字段多的银行股更常见）。
+     *
+     * <p>JDK HttpClient 不会自动解压；把压缩字节当 UTF-8 文本交给 JSON 解析器会报
+     * {@code Illegal character ((CTRL-CHAR, code 31))} —— 0x1f 正是 gzip 魔数的首字节。
+     * 2026-12-01 实测：招商银行（600036）的财务指标接口就踩了这个坑。
+     *
+     * @param response HTTP 响应（字节体）
+     * @return UTF-8 文本
+     * @throws IOException 解压失败
+     */
+    private static String decodeBody(HttpResponse<byte[]> response) throws IOException {
+        byte[] bytes = response.body();
+        if (bytes == null || bytes.length == 0) {
+            return "";
+        }
+        String encoding = response.headers().firstValue("Content-Encoding").orElse("");
+        boolean gzip = encoding.toLowerCase().contains("gzip")
+                || (bytes.length > 2 && (bytes[0] & 0xFF) == 0x1F && (bytes[1] & 0xFF) == 0x8B);
+        if (!gzip) {
+            return new String(bytes, StandardCharsets.UTF_8);
+        }
+        try (GZIPInputStream in = new GZIPInputStream(new ByteArrayInputStream(bytes))) {
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
     /** 节流：保证两次请求之间至少 requestIntervalMs 毫秒。 */
-    private synchronized void throttle() {
-        long wait = lastRequestAt + requestIntervalMs - System.currentTimeMillis();
+    private synchronized void throttle() {        long wait = lastRequestAt + requestIntervalMs - System.currentTimeMillis();
         if (wait > 0) {
             sleepQuietly(wait);
         }
