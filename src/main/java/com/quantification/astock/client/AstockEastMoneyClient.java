@@ -96,6 +96,9 @@ public class AstockEastMoneyClient {
                 .connectTimeout(Duration.ofMillis(connectTimeoutMs))
                 // 行情接口不支持 HTTP/2，强制 1.1 避免偶发协商问题
                 .version(HttpClient.Version.HTTP_1_1)
+                // 东财会按出口 IP 把请求 302 到"就近节点"（Mac 出口实测踩到过）。
+                // JDK HttpClient 默认不跟随重定向，不设这一项行情接口会直接失败。
+                .followRedirects(HttpClient.Redirect.ALWAYS)
                 .build();
     }
 
@@ -363,6 +366,13 @@ public class AstockEastMoneyClient {
                         .build();
                 HttpResponse<String> response =
                         http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (response.statusCode() >= 300 && response.statusCode() < 400) {
+                    // 正常情况下 followRedirects 已经处理了；还走到这里说明是"绕圈"或缺少必要 Cookie，
+                    // 把 Location 打出来，免得只看到一个干巴巴的 302。
+                    String location = response.headers().firstValue("Location").orElse("?");
+                    throw new AstockDataException("HTTP " + response.statusCode() + "（重定向到 " + location
+                            + "）：" + shortUrl(url));
+                }
                 if (response.statusCode() != 200) {
                     throw new AstockDataException("HTTP " + response.statusCode() + "：" + shortUrl(url));
                 }
