@@ -19,7 +19,8 @@ import org.junit.jupiter.api.Test;
 class AstockDividendServiceTest {
 
     /** 只测纯计算，不需要真实的 mapper / client。 */
-    private final AstockDividendService service = new AstockDividendService(null, null);
+    private final AstockDividendService service =
+            new AstockDividendService(null, null, AstockTestSupport.props());
 
     @Test
     @DisplayName("除权日当天及前后 3 个交易日：冻结")

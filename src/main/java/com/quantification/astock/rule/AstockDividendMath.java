@@ -262,11 +262,13 @@ public final class AstockDividendMath {
      * @param annualAnnounced  年终方案是否已公告
      * @param otherDps         其他报告期（如三季报 9 月）每股现金分红合计
      * @param otherAnnounced   其他报告期方案是否已公告
+     * @param latestExDate     该年度最近一次除权除息日（判断"这笔分红是不是太旧了"）
      */
     public record YearPlan(int year,
                            BigDecimal interimDps, boolean interimAnnounced,
                            BigDecimal annualDps, boolean annualAnnounced,
-                           BigDecimal otherDps, boolean otherAnnounced) {
+                           BigDecimal otherDps, boolean otherAnnounced,
+                           LocalDate latestExDate) {
 
         /** @return 该年度已公告部分的每股现金分红合计 */
         public BigDecimal totalDps() {
@@ -311,10 +313,15 @@ public final class AstockDividendMath {
                 other = other.add(nz(month.getValue().getDpsCash()));
                 otherAnnounced = true;
             }
+            LocalDate latestEx = months.values().stream()
+                    .map(AstockDividend::getExDate)
+                    .filter(java.util.Objects::nonNull)
+                    .max(java.util.Comparator.naturalOrder())
+                    .orElse(null);
             result.put(year, new YearPlan(year,
                     interim == null ? BigDecimal.ZERO : nz(interim.getDpsCash()), interim != null,
                     annual == null ? BigDecimal.ZERO : nz(annual.getDpsCash()), annual != null,
-                    other, otherAnnounced));
+                    other, otherAnnounced, latestEx));
         }
         return result;
     }
@@ -336,12 +343,25 @@ public final class AstockDividendMath {
      * @param asOfYear 当前会计年度
      * @return 预测 DPS；完全没有历史分红时返回空
      */
-    public static Optional<BigDecimal> forecastDps(Map<Integer, YearPlan> plans, int asOfYear) {
+    public static Optional<BigDecimal> forecastDps(Map<Integer, YearPlan> plans, LocalDate asOf,
+                                                   int maxAgeMonths) {
+        int asOfYear = asOf.getYear();
         YearPlan previous = null;
         for (int year = asOfYear - 1; year >= asOfYear - 6 && previous == null; year--) {
             previous = plans.get(year);
         }
         if (previous == null) {
+            return Optional.empty();
+        }
+        // 新鲜度闸门：不设的话"停发多年的公司"会一直用几年前的老 DPS 除今天的低价，
+        // 算出 67% 这种假高股息（振东制药/万科实测踩过，2026-12-11 复现）。
+        // 两道判据取严：① 最近一次除权日距今不超过 maxAgeMonths；
+        // ② 往回翻的年度不超过 2 年（容忍年报披露滞后，但不容忍翻三四年前的老账）。
+        if (asOfYear - previous.year() > 2) {
+            return Optional.empty();
+        }
+        LocalDate oldest = asOf.minusMonths(maxAgeMonths);
+        if (previous.latestExDate() != null && previous.latestExDate().isBefore(oldest)) {
             return Optional.empty();
         }
         YearPlan current = plans.get(asOfYear);

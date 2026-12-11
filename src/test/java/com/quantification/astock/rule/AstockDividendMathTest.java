@@ -214,7 +214,7 @@ class AstockDividendMathTest {
                 plan(2026, 6, "0.30", "董事会决议通过"));
         Map<Integer, AstockDividendMath.YearPlan> plans = AstockDividendMath.plansByYear(rows);
 
-        assertThat(AstockDividendMath.forecastDps(plans, 2026).orElseThrow())
+        assertThat(AstockDividendMath.forecastDps(plans, LocalDate.of(2026, 12, 11), 15).orElseThrow())
                 .as("年终未公告 → 沿用 2025 的年终 0.5")
                 .isEqualByComparingTo("0.80");
     }
@@ -227,7 +227,7 @@ class AstockDividendMathTest {
                 plan(2025, 12, "0.50", "实施分配"));
         Map<Integer, AstockDividendMath.YearPlan> plans = AstockDividendMath.plansByYear(rows);
 
-        assertThat(AstockDividendMath.forecastDps(plans, 2026).orElseThrow()).isEqualByComparingTo("0.80");
+        assertThat(AstockDividendMath.forecastDps(plans, LocalDate.of(2026, 12, 11), 15).orElseThrow()).isEqualByComparingTo("0.80");
     }
 
     @Test
@@ -239,7 +239,7 @@ class AstockDividendMathTest {
                 plan(2026, 6, "0.40", "股东大会通过"));
         Map<Integer, AstockDividendMath.YearPlan> plans = AstockDividendMath.plansByYear(rows);
 
-        assertThat(AstockDividendMath.forecastDps(plans, 2026).orElseThrow())
+        assertThat(AstockDividendMath.forecastDps(plans, LocalDate.of(2026, 12, 11), 15).orElseThrow())
                 .as("公告即算，不看是否实施")
                 .isEqualByComparingTo("0.90");
     }
@@ -252,7 +252,7 @@ class AstockDividendMathTest {
                 plan(2026, 6, "0", "预披露"));
         Map<Integer, AstockDividendMath.YearPlan> plans = AstockDividendMath.plansByYear(rows);
 
-        assertThat(AstockDividendMath.forecastDps(plans, 2026).orElseThrow())
+        assertThat(AstockDividendMath.forecastDps(plans, LocalDate.of(2026, 12, 11), 15).orElseThrow())
                 .as("2026 中期是占位行 → 视为未公告 → 沿用 2025（中期 0 + 年终 0.5）")
                 .isEqualByComparingTo("0.50");
     }
@@ -309,5 +309,29 @@ class AstockDividendMathTest {
         row.setPlanStatus(status);
         row.setImplementedAt("实施分配".equals(status) ? LocalDateTime.of(year + 1, 5, 18, 0, 0) : null);
         return row;
+    }
+
+    @Test
+    @DisplayName("新鲜度闸门：停发多年的公司不能拿 2022 年的老 DPS 算出假高股息")
+    void staleDividendYieldsNoForecast() {
+        List<AstockDividend> rows = List.of(
+                plan(2022, 12, "2.80", "实施分配"));
+        Map<Integer, AstockDividendMath.YearPlan> plans = AstockDividendMath.plansByYear(rows);
+
+        assertThat(AstockDividendMath.forecastDps(plans, LocalDate.of(2026, 12, 11), 15))
+                .as("2022 年就停发，2026 年不该有当期股息率")
+                .isEmpty();
+    }
+
+    @Test
+    @DisplayName("新鲜度闸门：正常按年分红的公司不受影响")
+    void freshDividendStillForecasts() {
+        List<AstockDividend> rows = List.of(
+                plan(2025, 12, "1.00", "实施分配"));
+        rows.get(0).setExDate(LocalDate.of(2026, 5, 18));
+        Map<Integer, AstockDividendMath.YearPlan> plans = AstockDividendMath.plansByYear(rows);
+
+        assertThat(AstockDividendMath.forecastDps(plans, LocalDate.of(2026, 12, 11), 15))
+                .isPresent();
     }
 }

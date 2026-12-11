@@ -44,12 +44,17 @@ public class AstockDividendService {
     /** 分红记录数据访问。 */
     private final AstockDividendMapper dividendMapper;
 
+    /** 模块参数（取分红新鲜度窗口）。 */
+    private final com.quantification.astock.AstockProperties properties;
+
     /** 东财客户端。 */
     private final AstockEastMoneyClient client;
 
-    public AstockDividendService(AstockDividendMapper dividendMapper, AstockEastMoneyClient client) {
+    public AstockDividendService(AstockDividendMapper dividendMapper, AstockEastMoneyClient client,
+                                 com.quantification.astock.AstockProperties properties) {
         this.dividendMapper = dividendMapper;
         this.client = client;
+        this.properties = properties;
     }
 
     /**
@@ -129,7 +134,8 @@ public class AstockDividendService {
         }
         Map<String, BigDecimal> result = new HashMap<>();
         for (Map.Entry<String, List<AstockDividend>> entry : byStock.entrySet()) {
-            AstockDividendMath.forecastDps(AstockDividendMath.plansByYear(entry.getValue()), asOf.getYear())
+            AstockDividendMath.forecastDps(AstockDividendMath.plansByYear(entry.getValue()), asOf,
+                            properties.dpsMaxAgeMonths())
                     .filter(dps -> dps.signum() > 0)
                     .ifPresent(dps -> result.put(entry.getKey(), dps));
         }
