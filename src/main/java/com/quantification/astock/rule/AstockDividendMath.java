@@ -367,11 +367,26 @@ public final class AstockDividendMath {
         YearPlan current = plans.get(asOfYear);
         BigDecimal interim = current != null && current.interimAnnounced()
                 ? current.interimDps() : previous.interimDps();
-        BigDecimal annual = current != null && current.annualAnnounced()
-                ? current.annualDps() : previous.annualDps();
+        boolean firstInterimEver = current != null && current.interimAnnounced()
+                && !previous.interimAnnounced();
+        BigDecimal annual;
+        if (current != null && current.annualAnnounced()) {
+            annual = current.annualDps();
+        } else if (firstInterimEver) {
+            // 去年只分年度、今年首次新增中期：中期是"把原来的年度分红拆出来一部分"，
+            // 不是加发。所以不能再把去年年度整笔加一遍（否则瑞丰银行 0.10+0.21 被算成 0.31）。
+            annual = BigDecimal.ZERO;
+        } else {
+            annual = previous.annualDps();
+        }
         BigDecimal other = current != null && current.otherAnnounced()
                 ? current.otherDps() : previous.otherDps();
-        return Optional.of(interim.add(annual).add(other));
+        BigDecimal total = interim.add(annual).add(other);
+        if (firstInterimEver && !current.annualAnnounced() && !current.otherAnnounced()) {
+            // 还不知道今年全年总额，先假设"总额维持去年的水平"（保守：宁可低估，不虚高）
+            total = total.max(previous.totalDps());
+        }
+        return Optional.of(total);
     }
 
     /**

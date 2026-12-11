@@ -334,4 +334,32 @@ class AstockDividendMathTest {
         assertThat(AstockDividendMath.forecastDps(plans, LocalDate.of(2026, 12, 11), 15))
                 .isPresent();
     }
+
+    @Test
+    @DisplayName("首次新增中期分红：不能把去年年度整笔再加一遍（瑞丰银行 0.10 + 0.21 ≠ 0.31）")
+    void firstInterimDoesNotDoubleCount() {
+        List<AstockDividend> rows = List.of(
+                plan(2025, 12, "0.21", "实施分配"),
+                plan(2026, 6, "0.10", "实施分配"));
+        Map<Integer, AstockDividendMath.YearPlan> plans = AstockDividendMath.plansByYear(rows);
+
+        BigDecimal dps = AstockDividendMath.forecastDps(plans, LocalDate.of(2026, 12, 11), 15).orElseThrow();
+
+        assertThat(dps)
+                .as("去年只有年度 0.21，今年新增中期 0.10 → 总额按去年水平 0.21 估，不能算成 0.31")
+                .isEqualByComparingTo("0.21");
+    }
+
+    @Test
+    @DisplayName("长期一年两次的公司：中期按公告值、年度沿用去年（神华口径不受影响）")
+    void regularTwoPaymentsStillCarryComponentwise() {
+        List<AstockDividend> rows = List.of(
+                plan(2025, 6, "0.98", "实施分配"),
+                plan(2025, 12, "1.03", "实施分配"),
+                plan(2026, 6, "0.98", "实施分配"));
+        Map<Integer, AstockDividendMath.YearPlan> plans = AstockDividendMath.plansByYear(rows);
+
+        assertThat(AstockDividendMath.forecastDps(plans, LocalDate.of(2026, 12, 11), 15).orElseThrow())
+                .isEqualByComparingTo("2.01");
+    }
 }
