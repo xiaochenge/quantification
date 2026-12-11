@@ -62,6 +62,12 @@ public class AstockDailyJob {
     /** 分红同步回看年数（够算 LF DPS、3 年 DPS 变化、5 年连续分红）。 */
     private static final int DIVIDEND_YEARS_BACK = 5;
 
+    /** 交易日判定的重试次数（防止接口抖动被误判成休市）。 */
+    private static final int TRADE_DAY_ATTEMPTS = 3;
+
+    /** 交易日判定重试间隔（毫秒）。 */
+    private static final long TRADE_DAY_RETRY_SLEEP_MS = 30_000L;
+
     private final AstockProperties properties;
     private final AstockEastMoneyClient client;
     private final AstockDividendService dividendService;
@@ -201,10 +207,27 @@ public class AstockDailyJob {
             return new Summary(today, false, false, 0, "未启用");
         }
 
-        // 1) 交易日判定：指数没有当天日线就说明今天没开市（节假日调休太多，不硬编码日历）
-        LocalDate latestTradeDate = client.fetchLatestIndexTradeDate();
-        if (latestTradeDate == null || !latestTradeDate.equals(today)) {
-            log.info("A股任务：{} 不是交易日（指数最新日线 {}），跳过", today, latestTradeDate);
+        // 1) 交易日判定：指数没有当天日线就说明今天没开市。
+        //    这样周末、春节/国庆/调休、临时休市全都不用维护日历 —— 市场开没开，指数日线说了算。
+        //    取指数失败时重试，避免把"接口抖动"误判成"今天休市"而漏掉一天。
+        LocalDate latestTradeDate = null;
+        for (int attempt = 1; attempt <= TRADE_DAY_ATTEMPTS; attempt++) {
+            latestTradeDate = client.fetchLatestIndexTradeDate();
+            if (latestTradeDate != null) {
+                break;
+            }
+            log.warn("交易日判定：指数日线取不到（第 {}/{} 次）", attempt, TRADE_DAY_ATTEMPTS);
+            if (attempt < TRADE_DAY_ATTEMPTS) {
+                sleepQuietly(TRADE_DAY_RETRY_SLEEP_MS);
+            }
+        }
+        if (latestTradeDate == null) {
+            log.warn("A股任务：{} 交易日判定失败（指数日线连续 {} 次取不到），本次跳过并等待下一交易日",
+                    today, TRADE_DAY_ATTEMPTS);
+            return new Summary(today, false, false, 0, "交易日判定失败");
+        }
+        if (!latestTradeDate.equals(today)) {
+            log.info("A股任务：{} 不是交易日（指数最新日线 {}，节假日/周末/调休），跳过", today, latestTradeDate);
             return new Summary(today, false, false, 0, "非交易日");
         }
 
@@ -336,6 +359,15 @@ public class AstockDailyJob {
         long cost = System.currentTimeMillis() - startedAt;
         log.info("A股任务完成：{} 评估 {} 只、新增事件 {} 条、耗时 {} ms", today, evaluated.size(), created, cost);
         return summary;
+    }
+
+    /** 睡眠（中断时恢复中断位）。 */
+    private static void sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /** 取简称，取不到就用代码。 */

@@ -39,6 +39,10 @@ const app = createApp({
     // 分页：一次只取 50 行，页面渲染量从几百行降到几十行（2026-12-11 后台卡顿）
     const astockScanPage = ref(1);
     const astockScanSize = ref(50);
+    // 「为什么没进池」弹窗：直接复用诊断接口，把 A~E 每条规则摊开
+    const admissionDialog = ref(false);
+    const admissionLoading = ref(false);
+    const admissionData = ref(null);
     const astockPushLog = ref([]);
     const astockPushDate = ref('');
 
@@ -115,6 +119,32 @@ const app = createApp({
       } finally {
         astockScanLoading.value = false;
       }
+    }
+
+    // 「为什么没进池」：调诊断接口，按 A~E 分组展示
+    async function showAdmission(code, name) {
+      admissionData.value = null;
+      admissionDialog.value = true;
+      admissionLoading.value = true;
+      try {
+        const res = await api.get('/api/admin/astock/admission', { params: { code } });
+        admissionData.value = res.data;
+      } catch (e) {
+        admissionDialog.value = false;
+        console.error('诊断接口失败', e);
+      } finally {
+        admissionLoading.value = false;
+      }
+    }
+
+    function admissionGroups(data) {
+      const groups = { A: [], B: [], C: [], D: [], E: [] };
+      (data?.outcomes || []).forEach(o => { (groups[o.group] || (groups[o.group] = [])).push(o); });
+      return groups;
+    }
+
+    function statusTag(status) {
+      return status === 'PASS' ? 'success' : status === 'FAIL' ? 'danger' : 'info';
     }
 
     // 推送记录：核对"那天推了什么、发成功没有"（批次标记行 eventId=0）
@@ -353,6 +383,7 @@ const app = createApp({
       astockEvents, astockPool, astockTab, astockLoading, astockUnconfirmed,
       ackEvents, ackAllUnconfirmed, astockReason, astockTagType, astockEventText,
       astockScan, astockScanMinYield, astockScanLoading, astockScanPage, astockScanSize,
+      admissionDialog, admissionLoading, admissionData, showAdmission, admissionGroups, statusTag,
       astockPushLog, astockPushDate,
       loadScan, loadPushLog,
     };
@@ -669,29 +700,69 @@ const app = createApp({
         </div>
 
         <div class="card">
-          <el-table :data="astockScan?.rows || []" stripe
-                    empty-text="还没有行情数据（要等 12:00 任务跑过一轮，或库里没有任何 astock_quote 记录）">
-            <el-table-column prop="stockCode" label="代码" width="90" />
-            <el-table-column prop="stockName" label="名称" width="120" />
-            <el-table-column label="11:30 价" width="100">
-              <template #default="s">{{ s.row.close != null ? s.row.close : '-' }}</template>
+          <el-table :data="astockScan?.rows || []" stripe size="small" style="width:100%"
+                      empty-text="还没有行情数据（要等 12:00 任务跑过一轮，或库里没有任何 astock_quote 记录）">
+            <el-table-column prop="stockCode" label="代码" width="82" fixed />
+            <el-table-column prop="stockName" label="名称" width="96" fixed />
+            <el-table-column label="11:30 价" width="90">
+              <template #default="s">{{ s.row.close != null ? Number(s.row.close).toFixed(2) : '-' }}</template>
             </el-table-column>
-            <el-table-column label="股息率" width="110" sortable>
-              <template #default="s"><b>{{ s.row.dividendYield != null ? s.row.dividendYield + '%' : '-' }}</b></template>
+            <el-table-column label="股息率" width="92" sortable>
+              <template #default="s"><b style="color:#e6a23c">{{ s.row.dividendYield != null ? Number(s.row.dividendYield).toFixed(2) + '%' : '-' }}</b></template>
             </el-table-column>
-            <el-table-column label="DPS(元/股)" width="120">
-              <template #default="s">{{ s.row.dpsUsed != null ? s.row.dpsUsed : '-' }}</template>
+            <el-table-column label="DPS" width="76">
+              <template #default="s">{{ s.row.dpsUsed != null ? Number(s.row.dpsUsed).toFixed(3) : '-' }}
+                <span style="color:#c0c4cc;font-size:11px">元</span></template>
             </el-table-column>
-            <el-table-column label="总市值" width="120">
+            <el-table-column label="分红率" width="86">
+              <template #default="s">{{ s.row.payoutPct != null ? Number(s.row.payoutPct).toFixed(1) + '%' : '-' }}</template>
+            </el-table-column>
+            <el-table-column label="ROE" width="76">
+              <template #default="s">{{ s.row.roe != null ? Number(s.row.roe).toFixed(2) + '%' : '-' }}</template>
+            </el-table-column>
+            <el-table-column label="毛利率" width="84">
+              <template #default="s">{{ s.row.grossMargin != null ? Number(s.row.grossMargin).toFixed(2) + '%' : '-' }}</template>
+            </el-table-column>
+            <el-table-column label="资产负债率" width="100">
+              <template #default="s">{{ s.row.debtRatio != null ? Number(s.row.debtRatio).toFixed(2) + '%' : '-' }}</template>
+            </el-table-column>
+            <el-table-column label="净利同比" width="92">
               <template #default="s">
-                {{ s.row.totalMarketCap != null ? (Number(s.row.totalMarketCap) / 100000000).toFixed(1) + ' 亿' : '-' }}
+                <span :style="{color: s.row.netProfitYoy >= 0 ? '#67c23a' : '#f56c6c'}">
+                  {{ s.row.netProfitYoy != null ? (Number(s.row.netProfitYoy) > 0 ? '+' : '') + Number(s.row.netProfitYoy).toFixed(2) + '%' : '-' }}
+                </span>
               </template>
             </el-table-column>
-            <el-table-column label="状态" min-width="160">
+            <el-table-column label="营收同比" width="92">
+              <template #default="s">{{ s.row.revenueYoy != null ? Number(s.row.revenueYoy).toFixed(2) + '%' : '-' }}</template>
+            </el-table-column>
+            <el-table-column label="最新报告期" width="104">
+              <template #default="s">{{ s.row.reportPeriod || '-' }}</template>
+            </el-table-column>
+            <el-table-column label="最近分红" width="150">
               <template #default="s">
-                <el-tag v-if="s.row.inPool === 1" type="success">在池</el-tag>
-                <el-tag v-else-if="s.row.isSt === 1" type="danger">ST</el-tag>
-                <span v-else style="color:#c0c4cc">未在池</span>
+                <span v-if="s.row.lastExDate">
+                  {{ s.row.lastExDate }}
+                  <span style="color:#8492a6">· {{ Number(s.row.lastDpsPer10).toFixed(2) }} 元/10股</span>
+                </span>
+                <span v-else style="color:#c0c4cc">-</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="总市值" width="92">
+              <template #default="s">
+                {{ s.row.totalMarketCap != null ? (Number(s.row.totalMarketCap) / 100000000).toFixed(0) + ' 亿' : '-' }}
+              </template>
+            </el-table-column>
+            <el-table-column label="状态" width="96" fixed="right">
+              <template #default="s">
+                <el-tag v-if="s.row.inPool === 1" type="success" size="small">在池</el-tag>
+                <el-tag v-else-if="s.row.isSt === 1" type="danger" size="small">ST</el-tag>
+                <span v-else style="color:#c0c4cc">-</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="明细" width="72" fixed="right">
+              <template #default="s">
+                <el-button link type="primary" size="small" @click="showAdmission(s.row.stockCode, s.row.stockName)">查看</el-button>
               </template>
             </el-table-column>
           </el-table>
@@ -709,6 +780,33 @@ const app = createApp({
                            @size-change="s => { astockScanSize = s; loadScan(null, 1); }" />
           </div>
         </div>
+
+        <el-dialog v-model="admissionDialog" width="780px"
+                   :title="(admissionData?.stockName || '') + ' 财务准入明细（为什么没进池）'">
+          <div v-loading="admissionLoading" style="min-height:120px">
+            <div v-if="admissionData" style="margin-bottom:10px;color:#606266">
+              股息率
+              <b>{{ admissionData.dividendYield != null ? Number(admissionData.dividendYield).toFixed(2) + '%' : '-' }}</b>
+              · 价格 {{ admissionData.price != null ? Number(admissionData.price).toFixed(2) : '-' }}
+              · 结论
+              <el-tag :type="admissionData.pass ? 'success' : 'danger'" size="small">
+                {{ admissionData.pass ? '财务准入通过' : '未通过' }}
+              </el-tag>
+              <span v-if="!admissionData.evaluated" style="color:#e6a23c">（库里没有财务快照，未评估）</span>
+            </div>
+            <div v-if="admissionData && admissionData.failedDetail"
+                 style="color:#f56c6c;margin-bottom:10px">卡在：{{ admissionData.failedDetail }}</div>
+            <div v-for="(items, group) in admissionGroups(admissionData)" :key="group">
+              <div v-if="items.length" style="margin:12px 0 6px;font-weight:600">{{ group }} 组</div>
+              <div v-for="o in items" :key="o.code"
+                   style="display:flex;gap:8px;padding:3px 0;font-size:13px;align-items:flex-start">
+                <el-tag :type="statusTag(o.status)" size="small" style="width:80px;flex:none">{{ o.status }}</el-tag>
+                <span style="width:200px;flex:none;color:#606266">{{ o.code }}</span>
+                <span style="color:#303133">{{ o.detail }}</span>
+              </div>
+            </div>
+          </div>
+        </el-dialog>
       </div>
 
       <!-- A股：推送记录 -->

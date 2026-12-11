@@ -7,6 +7,7 @@ import com.quantification.astock.mapper.AstockPushLogMapper;
 import com.quantification.astock.service.AstockAdmissionService;
 import com.quantification.astock.service.AstockPoolService;
 import com.quantification.astock.service.AstockQuoteService;
+import com.quantification.astock.service.AstockScanService;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -40,6 +41,8 @@ public class AstockController {
     /** 行情（全市场扫描：股息率排行与池子覆盖）。 */
     private final AstockQuoteService quoteService;
 
+    private final AstockScanService scanService;
+
     /** 每日任务（手工触发一轮，运维/上线验证用）。 */
     private final AstockDailyJob dailyJob;
 
@@ -50,10 +53,12 @@ public class AstockController {
     private final AstockPushLogMapper pushLogMapper;
 
     public AstockController(AstockPoolService poolService, AstockQuoteService quoteService,
+                            AstockScanService scanService,
                             AstockDailyJob dailyJob, AstockAdmissionService admissionService,
                             AstockPushLogMapper pushLogMapper) {
         this.poolService = poolService;
         this.quoteService = quoteService;
+        this.scanService = scanService;
         this.dailyJob = dailyJob;
         this.admissionService = admissionService;
         this.pushLogMapper = pushLogMapper;
@@ -116,12 +121,12 @@ public class AstockController {
      * @return 扫描结果
      */
     @GetMapping("/scan")
-    public AstockQuoteService.ScanResult scan(@RequestParam(required = false) String date,
+    public AstockScanService.ScanResult scan(@RequestParam(required = false) String date,
                                               @RequestParam(name = "min-yield", defaultValue = "0") double minYield,
                                               @RequestParam(defaultValue = "1") int page,
                                               @RequestParam(defaultValue = "50") int size) {
         LocalDate day = date == null || date.isBlank() ? null : LocalDate.parse(date);
-        return quoteService.scan(day, minYield, page, size);
+        return scanService.scan(day, minYield, page, size);
     }
 
     /**
