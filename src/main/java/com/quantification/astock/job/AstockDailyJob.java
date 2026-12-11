@@ -131,6 +131,17 @@ public class AstockDailyJob {
      * @return true = 已入队；false = 未启用或已有一轮在跑
      */
     public boolean triggerNow(boolean force) {
+        return triggerNow(force, false);
+    }
+
+    /**
+     * 手工触发一轮，并选择是否强制重发邮件。
+     *
+     * @param force      true = 即使今天已推送过也继续跑（只补数据）
+     * @param forceMail  true = 连"当天已推过"的邮件幂等也跳过，强行再发一封（手工运维专用）
+     * @return true = 已入队；false = 未启用或已有一轮在跑
+     */
+    public boolean triggerNow(boolean force, boolean forceMail) {
         if (!properties.enabled()) {
             log.info("A股任务未启用（astock.enabled=false），不触发");
             return false;
@@ -141,7 +152,7 @@ public class AstockDailyJob {
         }
         astockExecutor.submit(() -> {
             try {
-                runOnce(LocalDate.now(ZONE), force);
+                runOnce(LocalDate.now(ZONE), force, forceMail);
             } catch (Exception e) {
                 // 隔离红线：A股的失败绝不能把交易主程序拖下水
                 log.error("A股每日任务失败（不影响交易主程序）：{}", e.getMessage(), e);
@@ -170,6 +181,18 @@ public class AstockDailyJob {
      * @return 本轮摘要
      */
     public Summary runOnce(LocalDate today, boolean force) {
+        return runOnce(today, force, false);
+    }
+
+    /**
+     * 执行一轮完整流水线（可强制发信）。
+     *
+     * @param today     运行日
+     * @param force     true = 今天已推送过也继续跑
+     * @param forceMail true = 连邮件幂等也跳过，强行再发一封（手工运维专用）
+     * @return 本轮摘要
+     */
+    public Summary runOnce(LocalDate today, boolean force, boolean forceMail) {
         if (!properties.enabled()) {
             return new Summary(today, false, false, 0, "未启用");
         }
@@ -298,7 +321,7 @@ public class AstockDailyJob {
             summary = new Summary(today, true, false, created, "无变化，不推");
         } else {
             AstockPushService.PushResult result = pushService.push(today, unconfirmed,
-                    new ArrayList<>(quoteByCode.values()), anomalies);
+                    new ArrayList<>(quoteByCode.values()), anomalies, forceMail);
             summary = new Summary(today, true, result.sent(), created,
                     result.skipped() ? "只补数据（今天已推过，未重复发信）"
                             : (result.sent() ? "已推送" : "推送未成功"));

@@ -93,8 +93,23 @@ public class AstockPushService {
      */
     public PushResult push(LocalDate pushDate, List<AstockPoolEvent> events, List<AstockQuote> quotes,
                            List<Anomaly> anomalies) {
+        return push(pushDate, events, quotes, anomalies, false);
+    }
+
+    /**
+     * 推送（可强制重发）。
+     *
+     * @param pushDate     推送日
+     * @param events       未确认事件
+     * @param quotes       当日行情
+     * @param anomalies    数据异常
+     * @param forceResend  true = 忽略"当天已推过"的幂等（只给手工运维用，别让定时任务走这条路）
+     * @return 推送结果
+     */
+    public PushResult push(LocalDate pushDate, List<AstockPoolEvent> events, List<AstockQuote> quotes,
+                           List<Anomaly> anomalies, boolean forceResend) {
         String pushTime = properties.pushTime();
-        if (pushLogMapper.countBatch(pushDate, pushTime) > 0) {
+        if (!forceResend && pushLogMapper.countBatch(pushDate, pushTime) > 0) {
             log.info("A股推送：{} {} 已经发过，跳过（幂等）", pushDate, pushTime);
             return new PushResult(false, true, null);
         }

@@ -69,14 +69,17 @@ public class AstockController {
      * 则只补数据、<b>不会重复发信</b>（发信仍由推送层自己拦）。
      *
      * @param force true = 今天已推送过也继续跑（补数据，不发第二封）
+     * @param mail  true = 连邮件幂等也跳过，强行再发一封（手工运维专用，日常别用）
      * @return accepted=true 表示已入队；false 表示已有一轮在跑或模块未启用
      */
     @PostMapping("/run")
-    public Map<String, Object> run(@RequestParam(defaultValue = "false") boolean force) {
-        boolean accepted = dailyJob.triggerNow(force);
+    public Map<String, Object> run(@RequestParam(defaultValue = "false") boolean force,
+                                   @RequestParam(name = "mail", defaultValue = "false") boolean mail) {
+        boolean accepted = dailyJob.triggerNow(force, mail);
         return Map.of(
                 "accepted", accepted,
                 "force", force,
+                "mail", mail,
                 "note", accepted
                         ? "已入队，约 12 分钟（2 秒/次节流；首轮补财务最多约 1 小时）；之后刷新页面看结果"
                         : "未受理：上一轮还在跑，或 astock.enabled=false");
