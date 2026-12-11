@@ -12,6 +12,7 @@ import com.quantification.astock.rule.AstockAdmission;
 import com.quantification.astock.rule.AstockRuleEngine;
 import com.quantification.astock.service.AstockDividendService;
 import com.quantification.astock.service.AstockFinancialService;
+import com.quantification.astock.service.AstockIndustryService;
 import com.quantification.astock.service.AstockPoolService;
 import com.quantification.astock.service.AstockPushService;
 import com.quantification.astock.service.AstockQuoteService;
@@ -70,6 +71,7 @@ public class AstockDailyJob {
     private final AstockPoolService poolService;
     private final AstockPushService pushService;
     private final AstockPushLogMapper pushLogMapper;
+    private final AstockIndustryService industryService;
     private final ExecutorService astockExecutor;
 
     /** 防止"上一轮还没跑完又来一轮"（cron 重入 / 手工触发）。 */
@@ -84,6 +86,7 @@ public class AstockDailyJob {
                           AstockPoolService poolService,
                           AstockPushService pushService,
                           AstockPushLogMapper pushLogMapper,
+                          AstockIndustryService industryService,
                           @Qualifier("astockExecutor") ExecutorService astockExecutor) {
         this.properties = properties;
         this.client = client;
@@ -94,6 +97,7 @@ public class AstockDailyJob {
         this.poolService = poolService;
         this.pushService = pushService;
         this.pushLogMapper = pushLogMapper;
+        this.industryService = industryService;
         this.astockExecutor = astockExecutor;
     }
 
@@ -219,6 +223,8 @@ public class AstockDailyJob {
 
         // 3) 分红（按年度批量，一次几十页）+ 当年预测 DPS（前瞻口径：已公告组件 + 去年同组件回填）
         dividendService.syncRecentYears(year, DIVIDEND_YEARS_BACK);
+        // 3.1) 行业映射（约 12 页请求）：C3 资产负债率要按行业分档
+        industryService.sync(today);
         Map<String, BigDecimal> dpsByStock = dividendService.forecastDpsMap(today, DIVIDEND_YEARS_BACK);
 
         // 4) 行情 + 股息率
@@ -357,7 +363,8 @@ public class AstockDailyJob {
     private int evaluateAndDecide(String code, String name, AstockQuote quote, List<AstockDividend> rows,
                                   List<AstockFinancial> periods, Set<String> inPoolAfter, int year,
                                   LocalDate today) {
-        AstockAdmission admission = ruleEngine.evaluate(code, name, today, periods, rows, quote.getListDate());
+        AstockAdmission admission = ruleEngine.evaluate(code, name, today, periods, rows,
+                quote.getListDate(), industryService.industryOf(code));
         BigDecimal lf = quote.getDpsUsed();
         String dividendWarning = lf == null ? null
                 : dividendService.downgradeDetail(rows, lf, year).orElse(null);

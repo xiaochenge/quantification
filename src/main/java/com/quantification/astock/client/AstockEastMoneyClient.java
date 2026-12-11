@@ -20,7 +20,9 @@ import java.time.Duration;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.zip.GZIPInputStream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -391,6 +393,47 @@ public class AstockEastMoneyClient {
             rows.add(new CashflowRow(period, dec(row, "NETCASH_OPERATE"), dec(row, "CONSTRUCT_LONG_ASSET")));
         }
         return rows;
+    }
+
+    /**
+     * 批量拉全市场的「股票代码 → 行业名」映射（业绩报表接口，约 12 页请求）。
+     *
+     * <p>为什么要按行业分档：资产负债率一把尺子量不了所有行业 —— 银行天生 90%+、
+     * 地产建筑 80% 属常态、消费制造 50% 才合理。每天批量拉一次，比逐只查省得多。
+     *
+     * @param reportDate 取哪个报告期的行业数据（如 2026-09-30）
+     * @return 股票代码 → 东财行业名（如 银行Ⅱ / 化学制品）；接口没数据返回空 Map
+     * @throws AstockDataException 拉取失败
+     */
+    public Map<String, String> fetchIndustries(LocalDate reportDate) {
+        Map<String, String> result = new LinkedHashMap<>();
+        int pages = 1;
+        for (int page = 1; page <= pages && page <= 60; page++) {
+            String filter = "(REPORTDATE='" + reportDate + "')";
+            String url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+                    + "?reportName=RPT_LICO_FN_CPD&columns=SECURITY_CODE,PUBLISHNAME"
+                    + "&pageNumber=" + page + "&pageSize=500"
+                    + "&sortColumns=SECURITY_CODE&sortTypes=1"
+                    + "&filter=" + encode(filter);
+            JsonNode root = getJson(url);
+            JsonNode res = root.path("result");
+            if (res.isMissingNode() || res.isNull()) {
+                break;
+            }
+            pages = Math.max(pages, res.path("pages").asInt(1));
+            JsonNode data = res.path("data");
+            if (!data.isArray()) {
+                break;
+            }
+            for (JsonNode row : data) {
+                String code = row.path("SECURITY_CODE").asText("");
+                String industry = row.path("PUBLISHNAME").asText("");
+                if (!code.isEmpty() && !industry.isEmpty()) {
+                    result.put(code, industry);
+                }
+            }
+        }
+        return result;
     }
 
     /**

@@ -266,8 +266,7 @@ astock:
     dps-drop-min-pct: 80            # A2 单年 DPS 不得低于上年的 80%（允许回落 20%；0.5→0.52→0.53→0.5→0.55 这种可过）
     dps-span-max-pct: 40            # A2 窗口内极差/最大值上限（%），防忽高忽低
     dps-jump-max-pct: 200           # A2 单年超过上年 200% → 标记"突击分红"（只提示，不拦截）
-    payout-min: 40                  # A3 分红率下限（%）
-    payout-max: 95                  # A3 分红率上限（%）；>100% 直接排除
+    payout-max: 95                  # A3 分红率上限（%）；>100% 直接排除。没有下限：分红率低但股息率高是更便宜，不该拦
     cash-share-min: 80              # A4 现金分红占利润分配比例下限（%）
     dividend-to-fcf-max: 1.0        # A5 分红 / 自由现金流上限（倍数）
     payout-change-max: 30           # A6 分红率 3 年变化幅度上限（百分点）

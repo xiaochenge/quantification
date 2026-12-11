@@ -51,7 +51,6 @@ public record AstockProperties(
      * @param dpsDropMinPct             A2 单年 DPS 不得低于上年的百分比（80 = 最多允许回落 20%）
      * @param dpsSpanMaxPct             A2 回看窗口内 DPS 极差 / 最大值上限（%），40 = 不许忽高忽低
      * @param dpsJumpMaxPct             A2 单年 DPS 超过上年的百分比（200）→ 标记"突击分红"，只提示不拦截
-     * @param payoutMin                 A3 分红率下限（%，40），低于此算"抠门"
      * @param payoutMax                 A3 分红率上限（%，95），高于此不可持续；>100% 直接排除
      * @param cashShareMin              A4 现金分红占利润分配比例下限（%，80），排除高送转充数
      * @param dividendToFcfMax          A5 分红 / 自由现金流上限（倍数，1.0）
@@ -79,7 +78,6 @@ public record AstockProperties(
             double dpsDropMinPct,
             double dpsSpanMaxPct,
             double dpsJumpMaxPct,
-            double payoutMin,
             double payoutMax,
             double cashShareMin,
             double dividendToFcfMax,

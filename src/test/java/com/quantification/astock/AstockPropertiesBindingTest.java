@@ -60,7 +60,6 @@ class AstockPropertiesBindingTest {
         assertThat(rules.dpsDropMinPct()).isEqualTo(80.0);
         assertThat(rules.dpsSpanMaxPct()).isEqualTo(40.0);
         assertThat(rules.dpsJumpMaxPct()).isEqualTo(200.0);
-        assertThat(rules.payoutMin()).isEqualTo(40.0);
         assertThat(rules.payoutMax()).isEqualTo(95.0);
         assertThat(rules.cashShareMin()).isEqualTo(80.0);
         assertThat(rules.dividendToFcfMax()).isEqualTo(1.0);

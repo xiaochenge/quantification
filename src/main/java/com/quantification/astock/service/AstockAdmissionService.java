@@ -29,16 +29,20 @@ public class AstockAdmissionService {
     private final AstockFinancialService financialService;
     private final AstockRuleEngine ruleEngine;
 
+    private final AstockIndustryService industryService;
+
     public AstockAdmissionService(AstockQuoteMapper quoteMapper,
                                   AstockQuoteService quoteService,
                                   AstockDividendService dividendService,
                                   AstockFinancialService financialService,
-                                  AstockRuleEngine ruleEngine) {
+                                  AstockRuleEngine ruleEngine,
+                                  AstockIndustryService industryService) {
         this.quoteMapper = quoteMapper;
         this.quoteService = quoteService;
         this.dividendService = dividendService;
         this.financialService = financialService;
         this.ruleEngine = ruleEngine;
+        this.industryService = industryService;
     }
 
     /**
@@ -101,7 +105,8 @@ public class AstockAdmissionService {
         }
         AstockAdmission admission = ruleEngine.evaluate(stockCode,
                 quote == null ? null : quote.getStockName(), day, periods, rows,
-                quote == null ? null : quote.getListDate());
+                quote == null ? null : quote.getListDate(),
+                industryService.industryOf(stockCode));
         List<RuleLine> lines = admission.outcomes().stream()
                 .map(outcome -> new RuleLine(outcome.code().name(), outcome.code().group(),
                         outcome.status().name(), outcome.detail()))
