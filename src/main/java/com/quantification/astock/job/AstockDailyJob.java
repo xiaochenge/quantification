@@ -210,7 +210,8 @@ public class AstockDailyJob {
             return new Summary(today, true, false, 0, "今天已推过");
         }
         if (force && pushLogMapper.countBatch(today, properties.pushTime()) > 0) {
-            log.info("A股任务：{} 今天已推过，本次为强制补数据（不会重复发信）", today);
+            log.info("A股任务：{} 今天已推过，本次为强制补数据（{}）", today,
+                    forceMail ? "并按 mail=true 强制重发邮件" : "不重复发信");
         }
 
         int year = today.getYear();

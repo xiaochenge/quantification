@@ -60,6 +60,12 @@ public class AstockEastMoneyClient {
     /** 行情分页大小：东财单页最多 100 条，5000+ 只约 56 页。 */
     private static final int QUOTE_PAGE_SIZE = 100;
 
+    /** 行情整轮重试次数（每轮内部还有分页级重试与入口切换）。 */
+    private static final int QUOTE_FETCH_ATTEMPTS = 3;
+
+    /** 整轮重试之间的等待秒数：给东财节点恢复的时间，宁可慢也不要整轮报废。 */
+    private static final int QUOTE_RETRY_SLEEP_SECONDS = 90;
+
     /** 分红分页大小（500 条一页，一年全市场约 10 页）。 */
     private static final int DIVIDEND_PAGE_SIZE = 500;
 
@@ -136,6 +142,30 @@ public class AstockEastMoneyClient {
      * @throws AstockDataException 任意一页拉取失败
      */
     public List<QuoteSnapshot> fetchQuotes() {
+        // 行情是整轮任务的地基：某一页失败会让整轮报废（2026-12-11 实测：东财三个入口同时挂了 7 分钟，
+        // 当天 A股任务直接中止、邮件没发出去）。这里做"整轮重试"，每轮内部已经有分页级的重试与入口切换。
+        RuntimeException last = null;
+        for (int attempt = 1; attempt <= QUOTE_FETCH_ATTEMPTS; attempt++) {
+            try {
+                return fetchQuotesOnce();
+            } catch (RuntimeException e) {
+                last = e;
+                log.warn("行情拉取第 {}/{} 次失败：{}", attempt, QUOTE_FETCH_ATTEMPTS, e.getMessage());
+                if (attempt < QUOTE_FETCH_ATTEMPTS) {
+                    sleepQuietly(QUOTE_RETRY_SLEEP_SECONDS * 1000L);
+                }
+            }
+        }
+        throw last;
+    }
+
+    /**
+     * 拉一轮全市场行情（不含整体重试）。
+     *
+     * @return 全部行情快照
+     * @throws AstockDataException 某一页重试后仍失败
+     */
+    private List<QuoteSnapshot> fetchQuotesOnce() {
         List<QuoteSnapshot> all = new ArrayList<>();
         int total = -1;
         for (int page = 1; page <= 200; page++) {

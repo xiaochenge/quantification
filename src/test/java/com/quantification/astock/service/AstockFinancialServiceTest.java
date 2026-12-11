@@ -6,6 +6,7 @@ import com.quantification.astock.AstockTestSupport;
 import com.quantification.astock.entity.AstockFinancial;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.math.BigDecimal;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -74,5 +75,28 @@ class AstockFinancialServiceTest {
         List<AstockFinancial> cached = new ArrayList<>(AstockTestSupport.lingxiaoPeriods(true));
 
         assertThat(service.hasNewerReport(cached, null)).isFalse();
+    }
+
+    @Test
+    @DisplayName("回归：老报告期没有指标行（indicator=null）时合并不能 NPE（2026-12-11 实际踩到）")
+    void mergeToleratesNullIndicatorForOldPeriod() {
+        LocalDate old = LocalDate.of(2020, 12, 31);
+        com.quantification.astock.model.AstockRawRows.BalanceRow balance =
+                new com.quantification.astock.model.AstockRawRows.BalanceRow(old,
+                        AstockTestSupport.yi(1), AstockTestSupport.yi(2), AstockTestSupport.pct(3), AstockTestSupport.yi(4), AstockTestSupport.pct(5), AstockTestSupport.yi(6),
+                        AstockTestSupport.yi(7), AstockTestSupport.yi(8), AstockTestSupport.yi(9), BigDecimal.TEN, AstockTestSupport.yi(11), AstockTestSupport.yi(12), "标准无保留意见");
+        com.quantification.astock.model.AstockRawRows.CashflowRow cashflow =
+                new com.quantification.astock.model.AstockRawRows.CashflowRow(old, AstockTestSupport.yi(13), AstockTestSupport.yi(14));
+        com.quantification.astock.model.AstockRawRows.IncomeRow income =
+                new com.quantification.astock.model.AstockRawRows.IncomeRow(old, AstockTestSupport.yi(15), AstockTestSupport.yi(16), AstockTestSupport.yi(17), null);
+
+        AstockFinancial merged = AstockFinancialService.merge("002884", old, null, balance, cashflow, income);
+
+        assertThat(merged.getReportType()).as("没有指标行时用报告期月份推类型").isEqualTo("年报");
+        assertThat(merged.getOcf()).isEqualByComparingTo(AstockTestSupport.yi(13));
+        assertThat(merged.getNetProfit()).isEqualByComparingTo(AstockTestSupport.yi(16));
+        assertThat(merged.getDeductedNetProfit()).isEqualByComparingTo(AstockTestSupport.yi(17));
+        assertThat(merged.getEbit()).as("没有指标接口就没有每股 EBIT，不能算 EBIT").isNull();
+        assertThat(merged.getGrossMargin()).isNull();
     }
 }

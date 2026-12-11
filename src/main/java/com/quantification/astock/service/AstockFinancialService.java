@@ -229,7 +229,7 @@ public class AstockFinancialService {
      *   <li>OCF 优先用现金流量表，缺失时留空（不猜）。</li>
      * </ul>
      */
-    private static AstockFinancial merge(String stockCode, LocalDate period, IndicatorRow indicator,
+    static AstockFinancial merge(String stockCode, LocalDate period, IndicatorRow indicator,
                                          BalanceRow balance, CashflowRow cashflow, IncomeRow income) {
         AstockFinancial entity = new AstockFinancial();
         entity.setStockCode(stockCode);
@@ -280,7 +280,8 @@ public class AstockFinancialService {
             entity.setParentRetainedEarnings(balance.retainedEarnings());
             entity.setInterestBearingDebt(balance.interestBearingDebt());
             entity.setAuditOpinion(balance.auditOpinion());
-            if (indicator.ebitPerShare() != null && balance.shareCapital() != null) {
+            // indicator 可能为 null：利润表接口能覆盖到更老的报告期，那些期没有比率指标（EBIT 也就没有）
+            if (indicator != null && indicator.ebitPerShare() != null && balance.shareCapital() != null) {
                 entity.setEbit(indicator.ebitPerShare().multiply(balance.shareCapital()));
             }
         }
