@@ -402,8 +402,13 @@ public class AstockDailyJob {
             if (event.getConfirmed() == null || event.getConfirmed() == 0) {
                 continue; // 未确认的已在上面处理
             }
+            // 优先用用户点「已接收」时指定的暂停日期；没设过就退回全局周期
+            LocalDate snooze = event.getSnoozeUntil();
             LocalDate last = lastPushed.get(event.getStockCode());
-            if ((last == null || !last.isAfter(dueBefore)) && seen.add(event.getId())) {
+            boolean due = snooze != null
+                    ? !today.isBefore(snooze)
+                    : (last == null || !last.isAfter(dueBefore));
+            if (due && seen.add(event.getId())) {
                 result.add(event);
             }
         }

@@ -52,6 +52,9 @@ public class AstockPoolEvent {
     /** 确认时间。 */
     private LocalDateTime confirmedAt;
 
+    /** 已接收后的重新提醒日期（到期重新推送；null = 按全局复推周期）。 */
+    private java.time.LocalDate snoozeUntil;
+
     /** 落库时间。 */
     private LocalDateTime createdAt;
 
@@ -90,6 +93,9 @@ public class AstockPoolEvent {
 
     public LocalDateTime getConfirmedAt() { return confirmedAt; }
     public void setConfirmedAt(LocalDateTime confirmedAt) { this.confirmedAt = confirmedAt; }
+
+    public java.time.LocalDate getSnoozeUntil() { return snoozeUntil; }
+    public void setSnoozeUntil(java.time.LocalDate snoozeUntil) { this.snoozeUntil = snoozeUntil; }
 
     public LocalDateTime getCreatedAt() { return createdAt; }
     public void setCreatedAt(LocalDateTime createdAt) { this.createdAt = createdAt; }

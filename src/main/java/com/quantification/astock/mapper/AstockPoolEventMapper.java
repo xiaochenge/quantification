@@ -48,7 +48,7 @@ public interface AstockPoolEventMapper {
      */
     @Select("""
             SELECT e.id, e.stock_code, e.stock_name, e.event_type, e.reason_type, e.reason_code, e.reason_detail,
-                   e.dividend_yield, e.price, e.event_time, e.confirmed, e.confirmed_at, e.created_at
+                   e.dividend_yield, e.price, e.event_time, e.confirmed, e.confirmed_at, e.snooze_until, e.created_at
             FROM astock_pool_event e
             JOIN (SELECT stock_code, MAX(event_time) AS mt FROM astock_pool_event GROUP BY stock_code) x
               ON e.stock_code = x.stock_code AND e.event_time = x.mt
@@ -62,7 +62,7 @@ public interface AstockPoolEventMapper {
      */
     @Select("""
             SELECT e.id, e.stock_code, e.stock_name, e.event_type, e.reason_type, e.reason_code, e.reason_detail,
-                   e.dividend_yield, e.price, e.event_time, e.confirmed, e.confirmed_at, e.created_at
+                   e.dividend_yield, e.price, e.event_time, e.confirmed, e.confirmed_at, e.snooze_until, e.created_at
             FROM astock_pool_event e
             JOIN (SELECT stock_code, MAX(event_time) AS mt FROM astock_pool_event GROUP BY stock_code) x
               ON e.stock_code = x.stock_code AND e.event_time = x.mt
@@ -77,7 +77,7 @@ public interface AstockPoolEventMapper {
      */
     @Select("""
             SELECT id, stock_code, stock_name, event_type, reason_type, reason_code, reason_detail,
-                   dividend_yield, price, event_time, confirmed, confirmed_at, created_at
+                   dividend_yield, price, event_time, confirmed, confirmed_at, snooze_until, created_at
             FROM astock_pool_event
             WHERE confirmed = 0
             ORDER BY event_time DESC, id DESC
@@ -92,7 +92,7 @@ public interface AstockPoolEventMapper {
      */
     @Select("""
             SELECT id, stock_code, stock_name, event_type, reason_type, reason_code, reason_detail,
-                   dividend_yield, price, event_time, confirmed, confirmed_at, created_at
+                   dividend_yield, price, event_time, confirmed, confirmed_at, snooze_until, created_at
             FROM astock_pool_event
             ORDER BY event_time DESC, id DESC
             LIMIT #{limit}
@@ -109,12 +109,13 @@ public interface AstockPoolEventMapper {
     @Update("""
             <script>
             UPDATE astock_pool_event
-            SET confirmed = 1, confirmed_at = #{confirmedAt}
+            SET confirmed = 1, confirmed_at = #{confirmedAt}, snooze_until = #{snoozeUntil}
             WHERE confirmed = 0 AND id IN
             <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
             </script>
             """)
-    int confirm(@Param("ids") List<Long> ids, @Param("confirmedAt") LocalDateTime confirmedAt);
+    int confirm(@Param("ids") List<Long> ids, @Param("confirmedAt") LocalDateTime confirmedAt,
+                @Param("snoozeUntil") java.time.LocalDate snoozeUntil);
 
     /**
      * 把某只股票<b>最新一条事件</b>重新置为"未确认"，让它回到推送队列。
@@ -127,7 +128,7 @@ public interface AstockPoolEventMapper {
      */
     @Update("""
             UPDATE astock_pool_event
-            SET confirmed = 0, confirmed_at = NULL
+            SET confirmed = 0, confirmed_at = NULL, snooze_until = NULL
             WHERE id = (
                 SELECT max_id FROM (
                     SELECT MAX(id) AS max_id FROM astock_pool_event WHERE stock_code = #{stockCode}
@@ -147,7 +148,7 @@ public interface AstockPoolEventMapper {
     @Select("""
             SELECT e.id, e.stock_code, e.stock_name, e.event_type, e.reason_type, e.reason_code,
                    e.reason_detail, e.dividend_yield, e.price, e.event_time, e.confirmed,
-                   e.confirmed_at, e.created_at
+                   e.confirmed_at, e.snooze_until, e.created_at
             FROM astock_pool_event e
             JOIN (SELECT stock_code, MAX(id) AS max_id FROM astock_pool_event GROUP BY stock_code) t
               ON t.max_id = e.id

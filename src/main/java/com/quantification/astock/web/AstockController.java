@@ -48,6 +48,9 @@ public class AstockController {
     /** 持仓（持仓中的股票不再推送）。 */
     private final AstockHoldingService holdingService;
 
+    /** 模块参数（接收默认暂停天数等）。 */
+    private final com.quantification.astock.AstockProperties properties;
+
     /** 每日任务（手工触发一轮，运维/上线验证用）。 */
     private final AstockDailyJob dailyJob;
 
@@ -60,11 +63,13 @@ public class AstockController {
     public AstockController(AstockPoolService poolService, AstockQuoteService quoteService,
                             AstockScanService scanService, AstockHoldingService holdingService,
                             AstockDailyJob dailyJob, AstockAdmissionService admissionService,
+                            com.quantification.astock.AstockProperties properties,
                             AstockPushLogMapper pushLogMapper) {
         this.poolService = poolService;
         this.quoteService = quoteService;
         this.scanService = scanService;
         this.holdingService = holdingService;
+        this.properties = properties;
         this.dailyJob = dailyJob;
         this.admissionService = admissionService;
         this.pushLogMapper = pushLogMapper;
@@ -197,9 +202,12 @@ public class AstockController {
      * @return 实际确认条数
      */
     @PostMapping("/ack")
-    public Map<String, Object> ack(@RequestBody AckRequest request) {
-        int confirmed = poolService.confirm(request == null ? null : request.ids());
-        return Map.of("confirmed", confirmed);
+    public Map<String, Object> ack(@RequestBody(required = false) AckRequest request) {
+        Integer requested = request == null ? null : request.days();
+        // 没指定就按配置的默认值（astock.repush-after-days），并夹在 0~365 天之间
+        int days = requested == null ? properties.repushAfterDays() : requested;
+        int confirmed = poolService.confirm(request == null ? null : request.ids(), days);
+        return Map.of("confirmed", confirmed, "snoozeDays", days);
     }
 
     /**
@@ -257,8 +265,9 @@ public class AstockController {
     /**
      * 「已接收」的请求体。
      *
-     * @param ids 事件 ID 列表
+     * @param ids  事件 ID 列表
+     * @param days 几天后重新提醒（不传 = 配置的默认值，通常 7 天）
      */
-    public record AckRequest(List<Long> ids) {
+    public record AckRequest(List<Long> ids, Integer days) {
     }
 }

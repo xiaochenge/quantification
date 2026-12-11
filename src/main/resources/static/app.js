@@ -1,5 +1,6 @@
 /* 管理后台前端（免构建版）：Vue3 + Element Plus + ECharts，通过 axios 轮询后端只读接口。 */
 const { createApp, ref, onMounted, onBeforeUnmount, nextTick, watch } = Vue;
+const { ElMessageBox } = ElementPlus;
 
 const api = axios.create({ baseURL: '' });
 
@@ -68,11 +69,29 @@ const app = createApp({
       return astockEvents.value.filter(r => !r.confirmed);
     }
 
+    // 「已接收」= 我看过了，但不等于买了：让用户自己填"几天后再提醒"，到期会重新推。
     async function ackEvents(ids) {
       if (!ids || !ids.length) return;
+      let days;
+      try {
+        const res = await ElMessageBox.prompt(
+          '这几天先不提醒了？到期后这只股票会重新出现在推送里（0 = 明天就再推，最长 365 天）',
+          '已接收（共 ' + ids.length + ' 条）',
+          {
+            inputValue: '7',
+            inputPattern: /^\d{1,3}$/,
+            inputErrorMessage: '请输入 0~999 之间的整数天数',
+            confirmButtonText: '确定',
+            cancelButtonText: '取消',
+          },
+        );
+        days = Number(res.value);
+      } catch (e) {
+        return; // 用户取消
+      }
       astockLoading.value = true;
       try {
-        await api.post('/api/admin/astock/ack', { ids });
+        await api.post('/api/admin/astock/ack', { ids, days });
         await loadAstock();
       } catch (e) {
         console.error('确认失败', e);
@@ -614,7 +633,7 @@ const app = createApp({
               <el-tag style="margin-right:8px">在池 {{ astockPool.length }} 只</el-tag>
               <el-tag type="warning" style="margin-right:8px">未确认 {{ astockUnconfirmed().length }} 条</el-tag>
               <el-button size="small" type="primary" :loading="astockLoading"
-                         :disabled="!astockUnconfirmed().length" @click="ackAllUnconfirmed">全部已接收</el-button>
+                         :disabled="!astockUnconfirmed().length" @click="ackAllUnconfirmed">全部已接收…</el-button>
             </div>
           </div>
           <div style="margin-top:8px;color:#8492a6;font-size:12px;line-height:1.6">

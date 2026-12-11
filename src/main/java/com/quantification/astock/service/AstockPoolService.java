@@ -6,6 +6,7 @@ import com.quantification.astock.model.AstockEventType;
 import com.quantification.astock.model.AstockReasonType;
 import com.quantification.astock.model.AstockRuleCode;
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.HashSet;
 import java.util.List;
@@ -172,15 +173,17 @@ public class AstockPoolService {
     }
 
     /**
-     * 后台「已接收」：把指定事件标记为已确认（可批量）。
+     * 后台「已接收」：把指定事件标记为已确认，并设定"几天后重新提醒"。
      *
-     * @param ids 事件 ID
+     * @param ids       事件 ID
+     * @param snoozeDays 暂停天数（0 = 明天就再推；默认取配置的 repush-after-days）
      * @return 实际确认条数
      */
-    public int confirm(List<Long> ids) {
+    public int confirm(List<Long> ids, int snoozeDays) {
         if (ids == null || ids.isEmpty()) {
             return 0;
         }
-        return eventMapper.confirm(ids, LocalDateTime.now());
+        int days = Math.min(Math.max(snoozeDays, 0), 365);
+        return eventMapper.confirm(ids, LocalDateTime.now(), LocalDate.now().plusDays(days));
     }
 }
