@@ -12,6 +12,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -136,6 +137,21 @@ public class AstockPushService {
         boolean ok = mailSender.send(subject, body);
         logBatch(pushDate, pushTime, shown, ok ? "SUCCESS" : "FAILED", ok ? null : "SMTP 发送失败");
         return new PushResult(ok, false, subject);
+    }
+
+    /**
+     * 每只股票最后一次被推送的日期（"已接收 N 天后重新推"要用）。
+     *
+     * @return 股票代码 → 最后推送日期
+     */
+    public Map<String, java.time.LocalDate> lastPushDates() {
+        Map<String, java.time.LocalDate> result = new HashMap<>();
+        for (AstockPushLog row : pushLogMapper.findLastPushByStock()) {
+            if (row.getStockCode() != null && row.getPushDate() != null) {
+                result.put(row.getStockCode(), row.getPushDate());
+            }
+        }
+        return result;
     }
 
     /** 组装主题：`2026-11-30 投资池：入池 2 / 出池 1 / 数据异常 0`。 */

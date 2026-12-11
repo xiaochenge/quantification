@@ -12,6 +12,7 @@ import com.quantification.astock.rule.AstockAdmission;
 import com.quantification.astock.rule.AstockRuleEngine;
 import com.quantification.astock.service.AstockDividendService;
 import com.quantification.astock.service.AstockFinancialService;
+import com.quantification.astock.service.AstockHoldingService;
 import com.quantification.astock.service.AstockIndustryService;
 import com.quantification.astock.service.AstockPoolService;
 import com.quantification.astock.service.AstockPushService;
@@ -21,6 +22,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -78,6 +80,8 @@ public class AstockDailyJob {
     private final AstockPushService pushService;
     private final AstockPushLogMapper pushLogMapper;
     private final AstockIndustryService industryService;
+
+    private final AstockHoldingService holdingService;
     private final ExecutorService astockExecutor;
 
     /** 防止"上一轮还没跑完又来一轮"（cron 重入 / 手工触发）。 */
@@ -93,6 +97,7 @@ public class AstockDailyJob {
                           AstockPushService pushService,
                           AstockPushLogMapper pushLogMapper,
                           AstockIndustryService industryService,
+                          AstockHoldingService holdingService,
                           @Qualifier("astockExecutor") ExecutorService astockExecutor) {
         this.properties = properties;
         this.client = client;
@@ -104,6 +109,7 @@ public class AstockDailyJob {
         this.pushService = pushService;
         this.pushLogMapper = pushLogMapper;
         this.industryService = industryService;
+        this.holdingService = holdingService;
         this.astockExecutor = astockExecutor;
     }
 
@@ -343,8 +349,8 @@ public class AstockDailyJob {
         // 8) 写回当日池子构成（回溯用）
         quoteService.markPool(today, new ArrayList<>(inPoolAfter));
 
-        // 9) 推送未确认事件
-        List<AstockPoolEvent> unconfirmed = poolService.unconfirmed();
+        // 9) 推送：未确认的 + 已接收但过了复推周期的；持仓中的一律不推
+        List<AstockPoolEvent> unconfirmed = eventsToPush(today);
         Summary summary;
         if (unconfirmed.isEmpty() && anomalies.isEmpty()) {
             log.info("A股任务：{} 无池子变化、无数据异常，不发邮件（避免每日噪声）", today);
@@ -359,6 +365,49 @@ public class AstockDailyJob {
         long cost = System.currentTimeMillis() - startedAt;
         log.info("A股任务完成：{} 评估 {} 只、新增事件 {} 条、耗时 {} ms", today, evaluated.size(), created, cost);
         return summary;
+    }
+
+    /**
+     * 本轮该推送哪些事件。
+     *
+     * <p>规则（2026-12-11 按用户要求改）：
+     * <ul>
+     *   <li>在持仓里的股票：<b>一律不推</b>（这是唯一"永久静默"的入口）；</li>
+     *   <li>未确认的事件：每天都推（入池/出池都要让你知道）；</li>
+     *   <li>已确认（点过"已接收"）但仍在池的股票：距离上次推送 ≥
+     *       {@code astock.repush-after-days} 天（默认 7）→ 重新推一次。</li>
+     * </ul>
+     *
+     * @param today 运行日
+     * @return 要推送的事件
+     */
+    private List<AstockPoolEvent> eventsToPush(LocalDate today) {
+        Set<String> holdings = holdingService.codes();
+        Map<String, LocalDate> lastPushed = pushService.lastPushDates();
+        LocalDate dueBefore = today.minusDays(Math.max(properties.repushAfterDays(), 1));
+        List<AstockPoolEvent> result = new ArrayList<>();
+        Set<Long> seen = new HashSet<>();
+        for (AstockPoolEvent event : poolService.unconfirmed()) {
+            if (holdings.contains(event.getStockCode())) {
+                continue;
+            }
+            if (seen.add(event.getId())) {
+                result.add(event);
+            }
+        }
+        for (AstockPoolEvent event : poolService.currentPoolEvents()) {
+            if (holdings.contains(event.getStockCode())) {
+                continue;
+            }
+            if (event.getConfirmed() == null || event.getConfirmed() == 0) {
+                continue; // 未确认的已在上面处理
+            }
+            LocalDate last = lastPushed.get(event.getStockCode());
+            if ((last == null || !last.isAfter(dueBefore)) && seen.add(event.getId())) {
+                result.add(event);
+            }
+        }
+        return result;
     }
 
     /** 睡眠（中断时恢复中断位）。 */

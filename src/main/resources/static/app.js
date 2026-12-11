@@ -31,6 +31,8 @@ const app = createApp({
     // 「已接收」只对当前这一次状态有效，状态一变会生成新事件、重新每天推。
     const astockEvents = ref([]);
     const astockPool = ref([]);
+    // 持仓：只有"真正持有"才停止推送；点"已接收"只是暂停（复推周期后还会再推）
+    const astockHoldings = ref([]);
     const astockTab = ref('unconfirmed');
     const astockLoading = ref(false);
     const astockScan = ref(null);
@@ -48,12 +50,14 @@ const app = createApp({
 
     async function loadAstock() {
       try {
-        const [ev, pool] = await Promise.all([
+        const [ev, pool, holds] = await Promise.all([
           api.get('/api/admin/astock/events?limit=200'),
           api.get('/api/admin/astock/pool'),
+          api.get('/api/admin/astock/holdings'),
         ]);
         astockEvents.value = ev.data;
         astockPool.value = pool.data;
+        astockHoldings.value = holds.data;
       } catch (e) {
         console.error('A股数据刷新失败', e);
       }
@@ -98,6 +102,41 @@ const app = createApp({
 
     function astockEventText(row) {
       return row.eventType === 'ENTER' ? '入池' : '出池';
+    }
+
+    // 持仓列表
+    async function loadHoldings() {
+      try {
+        const res = await api.get('/api/admin/astock/holdings');
+        astockHoldings.value = res.data;
+      } catch (e) {
+        console.error('持仓加载失败', e);
+      }
+    }
+
+    function isHolding(code) {
+      return astockHoldings.value.some(h => h.stockCode === code);
+    }
+
+    async function addHolding(row) {
+      try {
+        await api.post('/api/admin/astock/holding', null, {
+          params: { code: row.stockCode, name: row.stockName || row.stockCode },
+        });
+        await loadHoldings();
+      } catch (e) {
+        console.error('加入持仓失败', e);
+      }
+    }
+
+    async function removeHolding(code) {
+      try {
+        await api.delete('/api/admin/astock/holding', { params: { code } });
+        await loadHoldings();
+        await loadAstock();
+      } catch (e) {
+        console.error('移出持仓失败', e);
+      }
     }
 
     // 全市场扫描：行情层是全量的（5000+ 只都算过股息率），财务层只对候选算过
@@ -381,6 +420,7 @@ const app = createApp({
       events, params, curve, pnl, host, hostHistory, frDialog, frSymbol, frHistory, tradeTab,
       pct, money, num, gb, memPct, diskPct, showFundingRate, levelTag, statusText, statusType,
       astockEvents, astockPool, astockTab, astockLoading, astockUnconfirmed,
+      astockHoldings, loadHoldings, isHolding, addHolding, removeHolding,
       ackEvents, ackAllUnconfirmed, astockReason, astockTagType, astockEventText,
       astockScan, astockScanMinYield, astockScanLoading, astockScanPage, astockScanSize,
       admissionDialog, admissionLoading, admissionData, showAdmission, admissionGroups, statusTag,
@@ -628,10 +668,40 @@ const app = createApp({
                 <el-table-column label="入池价" width="100">
                   <template #default="s">{{ s.row.price != null ? s.row.price : '-' }}</template>
                 </el-table-column>
-                <el-table-column label="说明" min-width="280">
+                <el-table-column label="说明" min-width="240">
                   <template #default="s">{{ astockReason(s.row) }}</template>
                 </el-table-column>
+                <el-table-column label="持仓" width="120" fixed="right">
+                  <template #default="s">
+                    <el-tag v-if="isHolding(s.row.stockCode)" type="success" size="small">已持仓·不推</el-tag>
+                    <el-button v-else link type="primary" size="small" @click="addHolding(s.row)">加入持仓</el-button>
+                  </template>
+                </el-table-column>
               </el-table>
+              <el-alert type="info" :closable="false" style="margin-top:12px"
+                title="「已接收」只是暂停，不是永久静默"
+                description="点已接收后，这只股票会在 7 天后重新出现在推送里（提醒你再看看）；真的买入了就点「加入持仓」，持仓期间不再推送。移出持仓后会自动回到推送队列。" />
+            </el-tab-pane>
+
+            <el-tab-pane :label="'持仓 ' + astockHoldings.length" name="holding">
+              <el-table :data="astockHoldings" stripe empty-text="还没有持仓（在池子页点「加入持仓」）">
+                <el-table-column prop="stockCode" label="代码" width="100" />
+                <el-table-column prop="stockName" label="名称" width="140" />
+                <el-table-column label="加入时间" width="180">
+                  <template #default="s">{{ s.row.addedAt ? s.row.addedAt.replace('T',' ').slice(0,16) : '-' }}</template>
+                </el-table-column>
+                <el-table-column prop="note" label="备注" min-width="200">
+                  <template #default="s">{{ s.row.note || '-' }}</template>
+                </el-table-column>
+                <el-table-column label="操作" width="140">
+                  <template #default="s">
+                    <el-button link type="danger" size="small" @click="removeHolding(s.row.stockCode)">移出持仓</el-button>
+                  </template>
+                </el-table-column>
+              </el-table>
+              <el-alert type="info" :closable="false" style="margin-top:12px"
+                title="移出持仓 = 重新开始推送"
+                description="移出后这只股票的最新事件会被重置为未确认，下一轮运行会重新推给你（不用等 7 天）。" />
             </el-tab-pane>
 
             <el-tab-pane label="全部事件" name="all">

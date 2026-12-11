@@ -65,4 +65,19 @@ public interface AstockPushLogMapper {
             ORDER BY event_id
             """)
     List<AstockPushLog> findByDate(@Param("pushDate") LocalDate pushDate);
+
+    /**
+     * 每只股票最后一次被推送的日期（用于"已接收 N 天后重新推"）。
+     *
+     * <p>批次标记行（stock_code = '-'）不算，只看个股。
+     *
+     * @return 每只股票一条（stock_code + push_date）
+     */
+    @Select("""
+            SELECT stock_code, MAX(push_date) AS push_date
+            FROM astock_push_log
+            WHERE stock_code <> '-'
+            GROUP BY stock_code
+            """)
+    List<AstockPushLog> findLastPushByStock();
 }

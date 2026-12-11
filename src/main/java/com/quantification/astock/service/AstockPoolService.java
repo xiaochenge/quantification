@@ -142,6 +142,17 @@ public class AstockPoolService {
     }
 
     /**
+     * 当前在池股票的最新事件（含已确认的）。
+     *
+     * <p>用途："已接收 N 天后重新推"要拿到在池股票，而不只是未确认的。
+     *
+     * @return 在池股票的最新事件
+     */
+    public List<AstockPoolEvent> currentPoolEvents() {
+        return eventMapper.findCurrentPoolEvents();
+    }
+
+    /**
      * 最近事件（后台列表）。
      *
      * @param limit 条数

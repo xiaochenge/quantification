@@ -276,7 +276,7 @@ class AstockRuleEngineTest {
     @DisplayName("阈值可配置：把毛利率下滑上限收紧回 5pct，凌霄 2026Q3 就出池")
     void thresholdsAreConfigurable() {
         AstockRuleEngine strict = new AstockRuleEngine(new AstockProperties(true, false, "11:30", "12:00",
-                5.0, 4.7, 30, 300, 3, 400, 15, rulesWithGrossMarginLimit(5)));
+                5.0, 4.7, 30, 7, 300, 3, 400, 15, rulesWithGrossMarginLimit(5)));
 
         AstockAdmission admission = strict.evaluate("002884", "凌霄泵业", LocalDate.of(2026, 11, 30),
                 AstockTestSupport.lingxiaoPeriods(true), AstockTestSupport.lingxiaoDividends(), LIST_DATE, "通用设备");

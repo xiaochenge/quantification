@@ -23,7 +23,7 @@ public final class AstockLiveProbe {
      * @param args 无
      */
     public static void main(String[] args) {
-        AstockProperties props = new AstockProperties(true, false, "11:30", "12:00", 5.0, 4.7, 30, 100, 3, 400, 15,
+        AstockProperties props = new AstockProperties(true, false, "11:30", "12:00", 5.0, 4.7, 30, 7, 100, 3, 400, 15,
                 new AstockProperties.Rules(5, 5, 80, 40, 200, 95, 80, 1.0, 30, 0.9, 85, 10, 10, 10, 1.5, 50, 4, 8, 3, -15, 2, 0.8, 2, 10, 3));
         AstockEastMoneyClient client = new AstockEastMoneyClient(props, 5000);
 

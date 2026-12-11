@@ -115,4 +115,43 @@ public interface AstockPoolEventMapper {
             </script>
             """)
     int confirm(@Param("ids") List<Long> ids, @Param("confirmedAt") LocalDateTime confirmedAt);
+
+    /**
+     * 把某只股票<b>最新一条事件</b>重新置为"未确认"，让它回到推送队列。
+     *
+     * <p>用途：从持仓里移出一只股票时，用户希望"继续推给我"。
+     * 只动最新一条，历史事件保持原样（事件表只追加、不篡改历史）。
+     *
+     * @param stockCode 6 位代码
+     * @return 影响行数
+     */
+    @Update("""
+            UPDATE astock_pool_event
+            SET confirmed = 0, confirmed_at = NULL
+            WHERE id = (
+                SELECT max_id FROM (
+                    SELECT MAX(id) AS max_id FROM astock_pool_event WHERE stock_code = #{stockCode}
+                ) latest
+            )
+            """)
+    int reopen(@Param("stockCode") String stockCode);
+
+    /**
+     * 当前在池股票的最新事件（含已确认的）。
+     *
+     * <p>和 {@link #findUnconfirmed()} 的区别：这里要的是"在池的股票"，
+     * 用来判断"已确认但到了复推时间"的那批。
+     *
+     * @return 在池股票的最新事件
+     */
+    @Select("""
+            SELECT e.id, e.stock_code, e.stock_name, e.event_type, e.reason_type, e.reason_code,
+                   e.reason_detail, e.dividend_yield, e.price, e.event_time, e.confirmed,
+                   e.confirmed_at, e.created_at
+            FROM astock_pool_event e
+            JOIN (SELECT stock_code, MAX(id) AS max_id FROM astock_pool_event GROUP BY stock_code) t
+              ON t.max_id = e.id
+            WHERE e.event_type = 'ENTER'
+            """)
+    List<AstockPoolEvent> findCurrentPoolEvents();
 }

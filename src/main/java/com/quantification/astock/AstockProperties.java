@@ -34,6 +34,7 @@ public record AstockProperties(
         double entryYield,
         double exitYield,
         int mailTopN,
+        int repushAfterDays,
         int requestIntervalMs,
         int maxRetries,
         int maxFinancialFetchPerRun,

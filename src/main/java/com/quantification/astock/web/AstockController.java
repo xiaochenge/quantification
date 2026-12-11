@@ -7,6 +7,7 @@ import com.quantification.astock.mapper.AstockPushLogMapper;
 import com.quantification.astock.service.AstockAdmissionService;
 import com.quantification.astock.service.AstockPoolService;
 import com.quantification.astock.service.AstockQuoteService;
+import com.quantification.astock.service.AstockHoldingService;
 import com.quantification.astock.service.AstockScanService;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -14,6 +15,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -43,6 +45,9 @@ public class AstockController {
 
     private final AstockScanService scanService;
 
+    /** 持仓（持仓中的股票不再推送）。 */
+    private final AstockHoldingService holdingService;
+
     /** 每日任务（手工触发一轮，运维/上线验证用）。 */
     private final AstockDailyJob dailyJob;
 
@@ -53,12 +58,13 @@ public class AstockController {
     private final AstockPushLogMapper pushLogMapper;
 
     public AstockController(AstockPoolService poolService, AstockQuoteService quoteService,
-                            AstockScanService scanService,
+                            AstockScanService scanService, AstockHoldingService holdingService,
                             AstockDailyJob dailyJob, AstockAdmissionService admissionService,
                             AstockPushLogMapper pushLogMapper) {
         this.poolService = poolService;
         this.quoteService = quoteService;
         this.scanService = scanService;
+        this.holdingService = holdingService;
         this.dailyJob = dailyJob;
         this.admissionService = admissionService;
         this.pushLogMapper = pushLogMapper;
@@ -194,6 +200,46 @@ public class AstockController {
     public Map<String, Object> ack(@RequestBody AckRequest request) {
         int confirmed = poolService.confirm(request == null ? null : request.ids());
         return Map.of("confirmed", confirmed);
+    }
+
+    /**
+     * 持仓列表。
+     *
+     * @return 持仓（新加入的在前）
+     */
+    @GetMapping("/holdings")
+    public java.util.List<com.quantification.astock.mapper.AstockHoldingMapper.HoldingRow> holdings() {
+        return holdingService.list();
+    }
+
+    /**
+     * 加入持仓：<b>此后不再推送这只股票</b>。
+     *
+     * @param code 6 位代码
+     * @param name 简称（可空）
+     * @param note 备注（可空）
+     * @return 操作结果
+     */
+    @PostMapping("/holding")
+    public Map<String, Object> addHolding(@RequestParam String code,
+                                          @RequestParam(required = false) String name,
+                                          @RequestParam(required = false) String note) {
+        boolean added = holdingService.add(code, name, note);
+        return Map.of("code", code, "added", added,
+                "note", added ? "已加入持仓，之后不再推送" : "已在持仓中，备注已更新");
+    }
+
+    /**
+     * 移出持仓：<b>重新回到推送队列</b>。
+     *
+     * @param code 6 位代码
+     * @return 操作结果
+     */
+    @DeleteMapping("/holding")
+    public Map<String, Object> removeHolding(@RequestParam String code) {
+        boolean removed = holdingService.remove(code);
+        return Map.of("code", code, "removed", removed,
+                "note", removed ? "已移出持仓，下次运行会重新推送" : "该股票不在持仓中");
     }
 
     /**

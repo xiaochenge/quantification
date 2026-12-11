@@ -50,6 +50,7 @@ class AstockPropertiesBindingTest {
         assertThat(props.exitYield()).isEqualTo(4.7);
         assertThat(props.mailTopN()).isEqualTo(30);
         assertThat(props.requestIntervalMs()).as("2 秒一次，宁慢勿被封").isEqualTo(2000);
+        assertThat(props.repushAfterDays()).as("已接收后多少天重新推").isEqualTo(7);
         assertThat(props.maxFinancialFetchPerRun()).isEqualTo(400);
         assertThat(props.dpsMaxAgeMonths()).as("分红新鲜度窗口，防停发公司的假高股息").isEqualTo(15);
 
