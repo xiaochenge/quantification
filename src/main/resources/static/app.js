@@ -36,6 +36,9 @@ const app = createApp({
     const astockScan = ref(null);
     const astockScanMinYield = ref(4.7);
     const astockScanLoading = ref(false);
+    // 分页：一次只取 50 行，页面渲染量从几百行降到几十行（2026-12-11 后台卡顿）
+    const astockScanPage = ref(1);
+    const astockScanSize = ref(50);
     const astockPushLog = ref([]);
     const astockPushDate = ref('');
 
@@ -94,12 +97,17 @@ const app = createApp({
     }
 
     // 全市场扫描：行情层是全量的（5000+ 只都算过股息率），财务层只对候选算过
-    async function loadScan(minYield) {
+    async function loadScan(minYield, page) {
       if (minYield != null) astockScanMinYield.value = minYield;
+      if (page != null) astockScanPage.value = page;
       astockScanLoading.value = true;
       try {
         const res = await api.get('/api/admin/astock/scan', {
-          params: { 'min-yield': astockScanMinYield.value, limit: 300 },
+          params: {
+            'min-yield': astockScanMinYield.value,
+            page: astockScanPage.value,
+            size: astockScanSize.value,
+          },
         });
         astockScan.value = res.data;
       } catch (e) {
@@ -344,7 +352,8 @@ const app = createApp({
       pct, money, num, gb, memPct, diskPct, showFundingRate, levelTag, statusText, statusType,
       astockEvents, astockPool, astockTab, astockLoading, astockUnconfirmed,
       ackEvents, ackAllUnconfirmed, astockReason, astockTagType, astockEventText,
-      astockScan, astockScanMinYield, astockScanLoading, astockPushLog, astockPushDate,
+      astockScan, astockScanMinYield, astockScanLoading, astockScanPage, astockScanSize,
+      astockPushLog, astockPushDate,
       loadScan, loadPushLog,
     };
   },
@@ -630,7 +639,7 @@ const app = createApp({
             </h3>
             <div>
               <el-select v-model="astockScanMinYield" size="small" style="width:170px;margin-right:8px"
-                         @change="loadScan()">
+                         @change="loadScan(null, 1)">
                 <el-option :value="0" label="全部分红股" />
                 <el-option :value="3" label="股息率 ≥ 3%" />
                 <el-option :value="4.7" label="≥ 4.7%（出池线）" />
@@ -686,6 +695,19 @@ const app = createApp({
               </template>
             </el-table-column>
           </el-table>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;flex-wrap:wrap;gap:8px">
+            <span style="color:#8492a6;font-size:12px">
+              共 {{ astockScan?.matched ?? 0 }} 只符合股息率条件，当前第 {{ astockScan?.page ?? 1 }} 页
+            </span>
+            <el-pagination background
+                           layout="sizes, prev, pager, next, jumper"
+                           :total="astockScan?.matched || 0"
+                           :page-size="astockScanSize"
+                           :current-page="astockScanPage"
+                           :page-sizes="[20, 50, 100, 200]"
+                           @current-change="p => loadScan(null, p)"
+                           @size-change="s => { astockScanSize = s; loadScan(null, 1); }" />
+          </div>
         </div>
       </div>
 

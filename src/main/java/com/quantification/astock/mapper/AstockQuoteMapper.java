@@ -202,11 +202,12 @@ public interface AstockQuoteMapper {
             FROM astock_quote
             WHERE trade_date = #{tradeDate} AND price_time = #{priceTime}
               AND dividend_yield IS NOT NULL AND dividend_yield >= #{minYieldPct}
-            ORDER BY dividend_yield DESC
-            LIMIT #{limit}
+            ORDER BY dividend_yield DESC, stock_code
+            LIMIT #{limit} OFFSET #{offset}
             """)
     List<AstockQuote> findTopYield(@Param("tradeDate") LocalDate tradeDate,
                                    @Param("priceTime") String priceTime,
                                    @Param("minYieldPct") java.math.BigDecimal minYieldPct,
-                                   @Param("limit") int limit);
+                                   @Param("limit") int limit,
+                                   @Param("offset") int offset);
 }

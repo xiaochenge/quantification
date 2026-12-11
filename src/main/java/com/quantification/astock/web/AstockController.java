@@ -78,7 +78,7 @@ public class AstockController {
                 "accepted", accepted,
                 "force", force,
                 "note", accepted
-                        ? "已入队，约 2~10 分钟（首轮要给候选股补财务）；之后刷新页面看结果"
+                        ? "已入队，约 12 分钟（2 秒/次节流；首轮补财务最多约 1 小时）；之后刷新页面看结果"
                         : "未受理：上一轮还在跑，或 astock.enabled=false");
     }
 
@@ -108,15 +108,17 @@ public class AstockController {
      *
      * @param date        交易日（yyyy-MM-dd）；不传 = 库里最近一个交易日
      * @param minYield    股息率下限（%，默认 0 = 只要有分红）
-     * @param limit       明细条数上限（默认 300，最多 2000）
+     * @param page        页码（从 1 开始；后台分页用，避免一次渲染几百行）
+     * @param size        每页条数（默认 50，最多 200）
      * @return 扫描结果
      */
     @GetMapping("/scan")
     public AstockQuoteService.ScanResult scan(@RequestParam(required = false) String date,
                                               @RequestParam(name = "min-yield", defaultValue = "0") double minYield,
-                                              @RequestParam(defaultValue = "300") int limit) {
+                                              @RequestParam(defaultValue = "1") int page,
+                                              @RequestParam(defaultValue = "50") int size) {
         LocalDate day = date == null || date.isBlank() ? null : LocalDate.parse(date);
-        return quoteService.scan(day, minYield, limit);
+        return quoteService.scan(day, minYield, page, size);
     }
 
     /**

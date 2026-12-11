@@ -253,7 +253,7 @@ astock:
   entry-yield: 5.0                  # 入池股息率门槛（%）
   exit-yield: 4.7                   # 出池门槛（%）：比入池低，形成滞回，防边界天天进出
   mail-top-n: 30                    # 邮件正文最多列多少只，其余写"另有 N 只，见后台"
-  request-interval-ms: 300          # 东财请求间隔（毫秒，约 3 次/秒），必须节流
+  request-interval-ms: 2000         # 东财请求间隔（毫秒，2 秒/次）；2026-12-11 从 300ms 放慢，宁慢勿被封
   max-retries: 3                    # 单次请求失败重试次数
   max-financial-fetch-per-run: 400  # 单轮最多补拉多少只股票的财务（冷启动保护）
   dps-max-age-months: 15            # 分红新鲜度上限（月）：超过窗口的旧分红不算当前股息率

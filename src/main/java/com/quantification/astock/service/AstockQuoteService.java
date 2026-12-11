@@ -150,6 +150,9 @@ public class AstockQuoteService {
                              int atLeastExit,
                              int atLeastEntry,
                              double minYield,
+                             int matched,
+                             int page,
+                             int size,
                              List<AstockQuote> rows) {
     }
 
@@ -161,13 +164,18 @@ public class AstockQuoteService {
      * @param limit       明细条数上限
      * @return 扫描结果；库里没有数据时 tradeDate 为 null、列表为空
      */
-    public ScanResult scan(LocalDate tradeDate, double minYieldPct, int limit) {
+    public ScanResult scan(LocalDate tradeDate, double minYieldPct, int page, int size) {
         String priceTime = properties.priceTime();
         LocalDate day = tradeDate == null ? quoteMapper.findLatestTradeDate(priceTime) : tradeDate;
+        int safePage = Math.max(page, 1);
+        int safeSize = Math.min(Math.max(size, 1), 200);
         if (day == null) {
-            return new ScanResult(null, 0, 0, 0, 0, minYieldPct, List.of());
+            return new ScanResult(null, 0, 0, 0, 0, minYieldPct, 0, safePage, safeSize, List.of());
         }
         BigDecimal floor = BigDecimal.valueOf(minYieldPct);
+        // 分页在 SQL 里做：一次只取一页，页面渲染量从几百行降到几十行（2026-12-11 后台卡顿）
+        int matched = quoteMapper.countYieldAtLeast(day, priceTime, floor);
+        int offset = (safePage - 1) * safeSize;
         return new ScanResult(
                 day,
                 quoteMapper.countDaily(day, priceTime),
@@ -175,7 +183,10 @@ public class AstockQuoteService {
                 quoteMapper.countYieldAtLeast(day, priceTime, BigDecimal.valueOf(properties.exitYield())),
                 quoteMapper.countYieldAtLeast(day, priceTime, BigDecimal.valueOf(properties.entryYield())),
                 minYieldPct,
-                quoteMapper.findTopYield(day, priceTime, floor, Math.min(Math.max(limit, 1), 2000)));
+                matched,
+                safePage,
+                safeSize,
+                quoteMapper.findTopYield(day, priceTime, floor, safeSize, offset));
     }
 
     /** 简称是否 ST/*ST。 */
