@@ -136,4 +136,25 @@ public final class AstockRawRows {
      */
     public record CashflowRow(LocalDate reportPeriod, BigDecimal ocf, BigDecimal capex) {
     }
+
+    /**
+     * 一个报告期的利润表要点（{@code RPT_DMSK_FN_INCOME}）。
+     *
+     * <p><b>为什么单独要这个接口</b>：主要指标接口（{@code ZYZBAjaxNew}）每种 type 只给 9 期，
+     * 而且 page/pageSize 参数无效，拿不到 4 年前的"同报告期"数据；
+     * 这个接口一次给 40+ 期（回溯到 2014 年），才能做
+     * 「2026 三季报 vs 2025/2024/2023 三季报」的同口径同比。
+     *
+     * @param reportPeriod       报告期
+     * @param revenue            营业总收入（元，累计）
+     * @param parentNetProfit    归母净利润（元，累计）
+     * @param deductedNetProfit  扣非归母净利润（元，累计）
+     * @param announceDate       公告日（可能为空）
+     */
+    public record IncomeRow(LocalDate reportPeriod,
+                            BigDecimal revenue,
+                            BigDecimal parentNetProfit,
+                            BigDecimal deductedNetProfit,
+                            LocalDate announceDate) {
+    }
 }

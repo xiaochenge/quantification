@@ -43,14 +43,32 @@ class AstockRuleEngineTest {
     }
 
     @Test
-    @DisplayName("凌霄 2026Q3：应因 D1 毛利率累计下滑 6.05pct 失效（验收第 2 条）")
-    void lingxiaoFailsOnGrossMarginDecline() {
+    @DisplayName("凌霄 2026Q3：毛利率跌 6.05pct，阈值放宽到 8pct 后应通过（2026-12-11 决策）")
+    void lingxiaoPassesAfterGrossMarginThresholdRaisedTo8() {
         AstockAdmission admission = engine.evaluate("002884", "凌霄泵业", LocalDate.of(2026, 11, 30),
                 AstockTestSupport.lingxiaoPeriods(true), AstockTestSupport.lingxiaoDividends(), LIST_DATE);
 
-        assertThat(admission.pass()).isFalse();
+        assertThat(outcome(admission, AstockRuleCode.D1_GROSS_MARGIN_DECLINE).status())
+                .as("6.05pct 低于 8pct 阈值，D1 应通过")
+                .isEqualTo(AstockRuleOutcome.Status.PASS);
+        assertThat(admission.pass())
+                .as("凌霄其余规则全部通过，D1 放宽后应整体通过，失败=%s", admission.failedCode())
+                .isTrue();
+    }
+
+    @Test
+    @DisplayName("毛利率下滑超过 8pct 仍然失效（阈值没被架空）")
+    void grossMarginDeclineBeyondThresholdStillFails() {
+        List<AstockFinancial> periods = new ArrayList<>(AstockTestSupport.lingxiaoPeriods(true));
+        // 2026Q3 毛利率 29.00 vs 2023 年报 37.91 → 下滑 8.91pct > 8
+        periods.stream().filter(p -> p.getReportPeriod().getYear() == 2026)
+                .forEach(p -> p.setGrossMargin(AstockTestSupport.pct(29.00)));
+
+        AstockAdmission admission = engine.evaluate("002884", "凌霄泵业", LocalDate.of(2026, 11, 30),
+                periods, AstockTestSupport.lingxiaoDividends(), LIST_DATE);
+
         assertThat(admission.failedCode()).isEqualTo(AstockRuleCode.D1_GROSS_MARGIN_DECLINE);
-        assertThat(admission.failedDetail()).contains("6.05");
+        assertThat(admission.failedDetail()).contains("8.91");
     }
 
     @Test
@@ -87,11 +105,11 @@ class AstockRuleEngineTest {
     }
 
     @Test
-    @DisplayName("DPS 下调 10% 排除（A2）")
+    @DisplayName("DPS 单年回落超过 20%（1.00 → 0.70）排除（A2）")
     void dpsCutIsRejected() {
         List<AstockDividend> dividends = AstockTestSupport.lingxiaoDividends();
         dividends.removeIf(d -> d.getReportYear() == 2025);
-        dividends.add(AstockTestSupport.dividend(2025, 0.90, 0, 1.27));
+        dividends.add(AstockTestSupport.dividend(2025, 0.70, 0, 1.27));
 
         AstockAdmission admission = engine.evaluate("002884", "凌霄泵业", LocalDate.of(2026, 4, 30),
                 AstockTestSupport.lingxiaoPeriods(false), dividends, LIST_DATE);
@@ -182,23 +200,47 @@ class AstockRuleEngineTest {
     }
 
     @Test
-    @DisplayName("阈值可配置：把毛利率下滑上限放宽到 10pct，凌霄 2026Q3 就不出池")
+    @DisplayName("阈值可配置：把毛利率下滑上限收紧回 5pct，凌霄 2026Q3 就出池")
     void thresholdsAreConfigurable() {
-        AstockProperties.Rules base = AstockTestSupport.rules();
-        AstockProperties.Rules loose = new AstockProperties.Rules(base.dividendStreakYears(), base.dpsChangeMin(),
-                base.payoutMin(), base.payoutMax(), base.cashShareMin(), base.dividendToFcfMax(),
-                base.payoutChangeMax(), base.ocfToNp5yMin(), base.deductedRatioMin(), base.receivablesGapMax(),
-                base.inventoryGapMax(), base.goodwillRatioMax(), base.debtToEbitdaMax(), base.debtRatioMax(),
-                base.listedYearsMin(), 10, base.grossMarginDeclineYears(), base.profitYoyFail(),
-                base.profitYoyFailPeriods(), base.ocfToNpFail(), base.ocfToNpFailPeriods(), base.roeTrendMin(),
-                base.roeTrendYears());
-        AstockRuleEngine looseEngine = new AstockRuleEngine(new AstockProperties(true, false, "11:30", "12:00",
-                5.0, 4.7, 30, 300, 3, 400, 15, loose));
+        AstockRuleEngine strict = new AstockRuleEngine(new AstockProperties(true, false, "11:30", "12:00",
+                5.0, 4.7, 30, 300, 3, 400, 15, rulesWithGrossMarginLimit(5)));
 
-        AstockAdmission admission = looseEngine.evaluate("002884", "凌霄泵业", LocalDate.of(2026, 11, 30),
+        AstockAdmission admission = strict.evaluate("002884", "凌霄泵业", LocalDate.of(2026, 11, 30),
                 AstockTestSupport.lingxiaoPeriods(true), AstockTestSupport.lingxiaoDividends(), LIST_DATE);
 
-        assertThat(admission.pass()).isTrue();
+        assertThat(admission.failedCode()).isEqualTo(AstockRuleCode.D1_GROSS_MARGIN_DECLINE);
+    }
+
+    /** 复制默认规则、只改毛利率下滑上限（配置化测试用）。 */
+    private static AstockProperties.Rules rulesWithGrossMarginLimit(double limit) {
+        AstockProperties.Rules base = AstockTestSupport.rules();
+        return new AstockProperties.Rules(base.dividendStreakYears(), base.dpsLookbackYears(),
+                base.dpsDropMinPct(), base.dpsSpanMaxPct(), base.dpsJumpMaxPct(), base.payoutMin(),
+                base.payoutMax(), base.cashShareMin(), base.dividendToFcfMax(), base.payoutChangeMax(),
+                base.ocfToNp5yMin(), base.deductedRatioMin(), base.receivablesGapMax(), base.inventoryGapMax(),
+                base.goodwillRatioMax(), base.debtToEbitdaMax(), base.debtRatioMax(), base.listedYearsMin(),
+                limit, base.grossMarginDeclineYears(), base.profitYoyFail(), base.profitYoyFailPeriods(),
+                base.ocfToNpFail(), base.ocfToNpFailPeriods(), base.roeTrendMin(), base.roeTrendYears());
+    }
+
+    /** 构造一期三季报（只带 D3 需要的两个字段）。 */
+    private static AstockFinancial q3(int year, double deductedYi, double ocfYi) {
+        AstockFinancial f = new AstockFinancial();
+        f.setStockCode("002884");
+        f.setReportPeriod(LocalDate.of(year, 9, 30));
+        f.setReportType("三季报");
+        f.setDataVersion(1);
+        f.setDeductedNetProfit(AstockTestSupport.yi(deductedYi));
+        f.setOcf(AstockTestSupport.yi(ocfYi));
+        return f;
+    }
+
+    /** 取某条规则的结果（断言用）。 */
+    private static AstockRuleOutcome outcome(AstockAdmission admission, AstockRuleCode code) {
+        return admission.outcomes().stream()
+                .filter(o -> o.code() == code)
+                .findFirst()
+                .orElseThrow();
     }
 
     /** 取出所有不通过的规则码（断言用）。 */

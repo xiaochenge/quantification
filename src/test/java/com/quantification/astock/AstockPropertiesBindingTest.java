@@ -56,7 +56,10 @@ class AstockPropertiesBindingTest {
         AstockProperties.Rules rules = props.rules();
         assertThat(rules).as("astock.rules 没绑上，启动会直接失败").isNotNull();
         assertThat(rules.dividendStreakYears()).isEqualTo(5);
-        assertThat(rules.dpsChangeMin()).isEqualTo(-5.0);
+        assertThat(rules.dpsLookbackYears()).isEqualTo(5);
+        assertThat(rules.dpsDropMinPct()).isEqualTo(80.0);
+        assertThat(rules.dpsSpanMaxPct()).isEqualTo(40.0);
+        assertThat(rules.dpsJumpMaxPct()).isEqualTo(200.0);
         assertThat(rules.payoutMin()).isEqualTo(40.0);
         assertThat(rules.payoutMax()).isEqualTo(95.0);
         assertThat(rules.cashShareMin()).isEqualTo(80.0);
@@ -69,8 +72,8 @@ class AstockPropertiesBindingTest {
         assertThat(rules.goodwillRatioMax()).isEqualTo(10.0);
         assertThat(rules.debtToEbitdaMax()).isEqualTo(1.5);
         assertThat(rules.debtRatioMax()).isEqualTo(50.0);
-        assertThat(rules.listedYearsMin()).isEqualTo(5);
-        assertThat(rules.grossMarginDeclineMax()).isEqualTo(5.0);
+        assertThat(rules.listedYearsMin()).isEqualTo(4);
+        assertThat(rules.grossMarginDeclineMax()).isEqualTo(8.0);
         assertThat(rules.grossMarginDeclineYears()).isEqualTo(3);
         assertThat(rules.profitYoyFail()).isEqualTo(-15.0);
         assertThat(rules.profitYoyFailPeriods()).isEqualTo(2);

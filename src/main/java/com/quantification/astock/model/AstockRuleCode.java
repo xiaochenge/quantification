@@ -48,14 +48,16 @@ public enum AstockRuleCode {
     E1_ST_STATUS("E", "ST/*ST 风险警示"),
     /** E2 近 3 年审计意见非"标准无保留"。 */
     E2_AUDIT_OPINION("E", "审计意见非标准无保留"),
-    /** E3 上市不足 5 年。 */
-    E3_LISTED_YEARS("E", "上市不足 5 年"),
+    /** E3 上市不足 4 年。 */
+    E3_LISTED_YEARS("E", "上市不足 4 年"),
     /** E4 控股股东质押比例 > 50%（v1 无免费数据源，标记未核验）。 */
     E4_PLEDGE_RATIO("E", "控股股东质押比例过高"),
     /** E5 证监会立案调查 / 近 1 年公开谴责（v1 无免费数据源，标记未核验）。 */
     E5_INVESTIGATION("E", "立案调查或公开谴责"),
     /** E6 数据缺失（缺数据 = 不通过，不得默认放行）。 */
-    E6_DATA_MISSING("E", "关键数据缺失");
+    E6_DATA_MISSING("E", "关键数据缺失"),
+    /** E7 扣非归母净利润 ≤ 0（剔除一次性损益后主业亏损，不可能是可持续分红标的）。 */
+    E7_DEDUCTED_LOSS("E", "扣非净利润为负（主业实质亏损）");
 
     /** 所属分组（A 分红 / B 现金流质量 / C 负债与资产 / D 趋势 / E 排除项）。 */
     private final String group;

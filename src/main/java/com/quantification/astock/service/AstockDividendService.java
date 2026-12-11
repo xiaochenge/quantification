@@ -110,6 +110,33 @@ public class AstockDividendService {
     }
 
     /**
+     * 批量算每只股票的<b>当年预测 DPS</b>（前瞻口径，2026-12-11 起使用）。
+     *
+     * <p>与 {@link #lfDpsMap} 的区别：LF 只看"最近一个已实施的完整年度"，会漏掉当年中期分红、
+     * 且整体滞后最多 12 个月；这里用「已公告组件 + 去年同组件回填」拼出当年值，
+     * 当年中期一分红就能立刻反映到股息率上。
+     *
+     * @param asOf      评估基准日
+     * @param yearsBack 往前取几年分红记录（建议 ≥5：要 5 年稳定性 + 当年预测）
+     * @return 股票代码 → 预测 DPS（元/股）；没有可用分红记录的股票不在 Map 里
+     */
+    public Map<String, BigDecimal> forecastDpsMap(LocalDate asOf, int yearsBack) {
+        Map<String, List<AstockDividend>> byStock = new HashMap<>();
+        for (int year = asOf.getYear() - yearsBack; year <= asOf.getYear(); year++) {
+            for (AstockDividend row : dividendMapper.findByReportYear(year)) {
+                byStock.computeIfAbsent(row.getStockCode(), k -> new ArrayList<>()).add(row);
+            }
+        }
+        Map<String, BigDecimal> result = new HashMap<>();
+        for (Map.Entry<String, List<AstockDividend>> entry : byStock.entrySet()) {
+            AstockDividendMath.forecastDps(AstockDividendMath.plansByYear(entry.getValue()), asOf.getYear())
+                    .filter(dps -> dps.signum() > 0)
+                    .ifPresent(dps -> result.put(entry.getKey(), dps));
+        }
+        return result;
+    }
+
+    /**
      * 取某只股票的全部分红记录（规则引擎与下调检测用）。
      *
      * @param stockCode 股票代码
@@ -195,7 +222,13 @@ public class AstockDividendService {
         entity.setBonusShare10(plan.bonusPer10() == null ? BigDecimal.ZERO : plan.bonusPer10());
         entity.setEps(plan.eps());
         entity.setPlanStatus(plan.progress());
-        entity.setPlanNoticeDate(plan.noticeDate());
+        // 公告日不能为空：它现在是唯一键的一部分（同一报告期可能有多条方案，用公告日区分）。
+        // 极少数方案没有公告日时，退回到除权日、再退到报告期，保证唯一键可用。
+        LocalDate noticeDate = plan.noticeDate();
+        if (noticeDate == null) {
+            noticeDate = plan.exDate() != null ? plan.exDate() : plan.reportPeriod();
+        }
+        entity.setPlanNoticeDate(noticeDate);
         entity.setExDate(plan.exDate());
         boolean implemented = plan.progress() != null && plan.progress().contains("实施");
         entity.setImplementedAt(implemented

@@ -47,7 +47,10 @@ public record AstockProperties(
      * 避免用一家公司把标准定死（过拟合）。
      *
      * @param dividendStreakYears       A1 连续现金分红年数下限（年）
-     * @param dpsChangeMin              A2 近 3 年 DPS 变化下限（%，-5）
+     * @param dpsLookbackYears          A2 倒查年数（5；上市不足 5 年时按实际年数，最少 4）
+     * @param dpsDropMinPct             A2 单年 DPS 不得低于上年的百分比（80 = 最多允许回落 20%）
+     * @param dpsSpanMaxPct             A2 回看窗口内 DPS 极差 / 最大值上限（%），40 = 不许忽高忽低
+     * @param dpsJumpMaxPct             A2 单年 DPS 超过上年的百分比（200）→ 标记"突击分红"，只提示不拦截
      * @param payoutMin                 A3 分红率下限（%，40），低于此算"抠门"
      * @param payoutMax                 A3 分红率上限（%，95），高于此不可持续；>100% 直接排除
      * @param cashShareMin              A4 现金分红占利润分配比例下限（%，80），排除高送转充数
@@ -60,7 +63,7 @@ public record AstockProperties(
      * @param goodwillRatioMax          B5 商誉 / 净资产上限（%，10）
      * @param debtToEbitdaMax           C1 有息负债 / EBITDA 上限（倍数，1.5）
      * @param debtRatioMax              C3 资产负债率上限（%，50）
-     * @param listedYearsMin            E3 上市年数下限（年，5）
+     * @param listedYearsMin            E3 上市年数下限（年，4）
      * @param grossMarginDeclineMax     D1 近 3 年毛利率累计下滑上限（百分点，>5 即失效）
      * @param grossMarginDeclineYears   D1 回看的年数（3）
      * @param profitYoyFail             D2 净利润同比失效线（%，-15）
@@ -72,7 +75,10 @@ public record AstockProperties(
      */
     public record Rules(
             int dividendStreakYears,
-            double dpsChangeMin,
+            int dpsLookbackYears,
+            double dpsDropMinPct,
+            double dpsSpanMaxPct,
+            double dpsJumpMaxPct,
             double payoutMin,
             double payoutMax,
             double cashShareMin,

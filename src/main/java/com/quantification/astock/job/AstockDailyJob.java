@@ -193,13 +193,12 @@ public class AstockDailyJob {
         int year = today.getYear();
         long startedAt = System.currentTimeMillis();
 
-        // 3) 分红（按年度批量，一次几十页）+ LF DPS（含"分红太旧"过滤，防停发多年公司算出假高股息）
+        // 3) 分红（按年度批量，一次几十页）+ 当年预测 DPS（前瞻口径：已公告组件 + 去年同组件回填）
         dividendService.syncRecentYears(year, DIVIDEND_YEARS_BACK);
-        Map<String, BigDecimal> lfDps = dividendService.lfDpsMap(today, DIVIDEND_YEARS_BACK,
-                properties.dpsMaxAgeMonths());
+        Map<String, BigDecimal> dpsByStock = dividendService.forecastDpsMap(today, DIVIDEND_YEARS_BACK);
 
         // 4) 行情 + 股息率
-        quoteService.refresh(today, lfDps);
+        quoteService.refresh(today, dpsByStock);
 
         Map<String, AstockQuote> quoteByCode = new LinkedHashMap<>();
         for (AstockQuote quote : quoteService.daily(today)) {
@@ -225,7 +224,13 @@ public class AstockDailyJob {
         int truncated = 0;
         for (String code : watch) {
             List<AstockFinancial> cached = financials.getOrDefault(code, List.of());
-            if (!financialService.needsRefresh(cached, today)) {
+            // 每天一次轻量探测（约 2KB）：只有报告期变新了才去拉 4 个详情接口，避免重复查询。
+            // 探测接口失败时退回"超过窗口期全量刷新"的兜底，不能让当天的结论开天窗。
+            LocalDate probe = financialService.probeLatestReport(code);
+            boolean needFetch = probe != null
+                    ? financialService.hasNewerReport(cached, probe)
+                    : financialService.needsRefresh(cached, today);
+            if (!needFetch) {
                 continue;
             }
             if (fetched >= financialService.maxFetchPerRun()) {

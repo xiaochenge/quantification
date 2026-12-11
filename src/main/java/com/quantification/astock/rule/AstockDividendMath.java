@@ -245,6 +245,200 @@ public final class AstockDividendMath {
         return Optional.empty();
     }
 
+    // ------------------------------------------------------------------
+    // 前瞻口径（2026-12-11 新增，见 docs v0.3）
+    // ------------------------------------------------------------------
+
+    /**
+     * 一个会计年度的分红计划，按"报告期组件"拆开（<b>含未实施预案</b>）。
+     *
+     * <p>为什么要拆组件：股息率不再只看"最近一个已实施年报"，而是
+     * <b>中期 + 年终</b> 拼出当年预测值，缺哪个组件就沿用去年同一个组件。
+     *
+     * @param year             会计年度
+     * @param interimDps       中期（6 月报告期）每股现金分红
+     * @param interimAnnounced 中期方案是否已公告（金额 &gt; 0 才算；"预披露"占位行不算）
+     * @param annualDps        年终（12 月报告期）每股现金分红
+     * @param annualAnnounced  年终方案是否已公告
+     * @param otherDps         其他报告期（如三季报 9 月）每股现金分红合计
+     * @param otherAnnounced   其他报告期方案是否已公告
+     */
+    public record YearPlan(int year,
+                           BigDecimal interimDps, boolean interimAnnounced,
+                           BigDecimal annualDps, boolean annualAnnounced,
+                           BigDecimal otherDps, boolean otherAnnounced) {
+
+        /** @return 该年度已公告部分的每股现金分红合计 */
+        public BigDecimal totalDps() {
+            return interimDps.add(annualDps).add(otherDps);
+        }
+    }
+
+    /**
+     * 按会计年度汇总「分红计划」，<b>不要求已实施</b>，同一年度同一月份只取最新公告的一条。
+     *
+     * <p>取最新的原因：同一个报告期可能有原方案和修正方案（东财给多条），
+     * 累加会重复计算，所以按公告日/版本号取最后一条。
+     *
+     * <p>金额为 0 的行（如茅台 2026-06-30 的"预披露"占位）视为<b>未公告</b>，
+     * 否则会把当年中期分红当成 0，白白压低股息率。
+     *
+     * @param rows 某只股票的全部分红记录
+     * @return 年度 → 计划；没有可用记录的年度不在 Map 里
+     */
+    public static Map<Integer, YearPlan> plansByYear(List<AstockDividend> rows) {
+        Map<Integer, Map<Integer, AstockDividend>> byYearMonth = new HashMap<>();
+        for (AstockDividend row : rows) {
+            if (row.getReportPeriod() == null || nz(row.getDpsCash()).signum() <= 0) {
+                continue;
+            }
+            byYearMonth
+                    .computeIfAbsent(row.getReportPeriod().getYear(), key -> new HashMap<>())
+                    .merge(row.getReportPeriod().getMonthValue(), row, AstockDividendMath::laterPlan);
+        }
+        Map<Integer, YearPlan> result = new HashMap<>();
+        for (Map.Entry<Integer, Map<Integer, AstockDividend>> entry : byYearMonth.entrySet()) {
+            int year = entry.getKey();
+            Map<Integer, AstockDividend> months = entry.getValue();
+            AstockDividend interim = months.get(6);
+            AstockDividend annual = months.get(12);
+            BigDecimal other = BigDecimal.ZERO;
+            boolean otherAnnounced = false;
+            for (Map.Entry<Integer, AstockDividend> month : months.entrySet()) {
+                if (month.getKey() == 6 || month.getKey() == 12) {
+                    continue;
+                }
+                other = other.add(nz(month.getValue().getDpsCash()));
+                otherAnnounced = true;
+            }
+            result.put(year, new YearPlan(year,
+                    interim == null ? BigDecimal.ZERO : nz(interim.getDpsCash()), interim != null,
+                    annual == null ? BigDecimal.ZERO : nz(annual.getDpsCash()), annual != null,
+                    other, otherAnnounced));
+        }
+        return result;
+    }
+
+    /**
+     * 当年（未走完的会计年度）的<b>预测每股分红</b>。
+     *
+     * <p>规则（按你的口径）：
+     * <ol>
+     *   <li>某个组件已经公告（<b>不看是否实施</b>）→ 用公告值；</li>
+     *   <li>某个组件还没公告 → 沿用<b>上一个完整年度同一个组件</b>的值；</li>
+     *   <li>全年一点公告都没有 → 等于把去年两个组件都沿用，结果就是去年的全年 DPS。</li>
+     * </ol>
+     *
+     * <p>例：2025 年中期 0.3 + 年终 0.5 = 0.8；2026 中期已公告 0.3、年终未公告
+     * → 0.3 + 0.5 = 0.8；若 2026 中期也没公告 → 0.3 + 0.5 = 0.8。
+     *
+     * @param plans    年度计划
+     * @param asOfYear 当前会计年度
+     * @return 预测 DPS；完全没有历史分红时返回空
+     */
+    public static Optional<BigDecimal> forecastDps(Map<Integer, YearPlan> plans, int asOfYear) {
+        YearPlan previous = null;
+        for (int year = asOfYear - 1; year >= asOfYear - 6 && previous == null; year--) {
+            previous = plans.get(year);
+        }
+        if (previous == null) {
+            return Optional.empty();
+        }
+        YearPlan current = plans.get(asOfYear);
+        BigDecimal interim = current != null && current.interimAnnounced()
+                ? current.interimDps() : previous.interimDps();
+        BigDecimal annual = current != null && current.annualAnnounced()
+                ? current.annualDps() : previous.annualDps();
+        BigDecimal other = current != null && current.otherAnnounced()
+                ? current.otherDps() : previous.otherDps();
+        return Optional.of(interim.add(annual).add(other));
+    }
+
+    /**
+     * 分红稳定性（A2）：回看若干个完整年度的每股分红。
+     *
+     * @param years             回看年数
+     * @param dps               逐年 DPS（升序年份）
+     * @param worstDropPct      DPS 同比最低值（%，100 = 持平，80 = 跌了 20%）
+     * @param spanPct           窗口内 (max−min)/max（%）
+     * @param maxJumpPct        DPS 同比最高值（%），&gt;200 视为"突击分红"
+     * @param jumpSuspicious    是否有单年暴涨（只提示不拦截）
+     */
+    public record Stability(int years, List<Integer> yearList, List<BigDecimal> dps,
+                            BigDecimal worstDropPct, BigDecimal spanPct,
+                            BigDecimal maxJumpPct, boolean jumpSuspicious) {
+    }
+
+    /**
+     * 计算近 {@code years} 个完整年度的 DPS 稳定性。
+     *
+     * <p>缺任何一年都返回空（数据不足，不猜）——"跳着年比"会把异常藏起来。
+     *
+     * @param plans             年度计划
+     * @param latestCompleteYear 最近一个完整年度
+     * @param years             回看年数
+     * @return 稳定性指标；数据不足返回空
+     */
+    public static Optional<Stability> stability(Map<Integer, YearPlan> plans, int latestCompleteYear, int years) {
+        if (years < 2) {
+            return Optional.empty();
+        }
+        List<Integer> yearList = new java.util.ArrayList<>();
+        List<BigDecimal> dpsList = new java.util.ArrayList<>();
+        for (int year = latestCompleteYear - years + 1; year <= latestCompleteYear; year++) {
+            YearPlan plan = plans.get(year);
+            if (plan == null || plan.totalDps().signum() <= 0) {
+                return Optional.empty();
+            }
+            yearList.add(year);
+            dpsList.add(plan.totalDps());
+        }
+        BigDecimal worstDrop = null;
+        BigDecimal maxJump = null;
+        for (int i = 1; i < dpsList.size(); i++) {
+            if (dpsList.get(i - 1).signum() <= 0) {
+                return Optional.empty();
+            }
+            BigDecimal pct = dpsList.get(i).multiply(BigDecimal.valueOf(100))
+                    .divide(dpsList.get(i - 1), 2, RoundingMode.HALF_UP);
+            if (worstDrop == null || pct.compareTo(worstDrop) < 0) {
+                worstDrop = pct;
+            }
+            if (maxJump == null || pct.compareTo(maxJump) > 0) {
+                maxJump = pct;
+            }
+        }
+        BigDecimal max = dpsList.stream().max(BigDecimal::compareTo).orElseThrow();
+        BigDecimal min = dpsList.stream().min(BigDecimal::compareTo).orElseThrow();
+        BigDecimal span = max.subtract(min).multiply(BigDecimal.valueOf(100))
+                .divide(max, 2, RoundingMode.HALF_UP);
+        return Optional.of(new Stability(years, List.copyOf(yearList), List.copyOf(dpsList),
+                worstDrop, span, maxJump, maxJump != null && maxJump.compareTo(BigDecimal.valueOf(200)) > 0));
+    }
+
+    /** 同一会计年度同一月份有多条方案时，取"公告更晚"的那条（修正方案覆盖原方案）。 */
+    private static AstockDividend laterPlan(AstockDividend a, AstockDividend b) {
+        LocalDate da = a.getPlanNoticeDate();
+        LocalDate db = b.getPlanNoticeDate();
+        if (da == null && db == null) {
+            return version(b) >= version(a) ? b : a;
+        }
+        if (da == null) {
+            return b;
+        }
+        if (db == null) {
+            return a;
+        }
+        if (da.equals(db)) {
+            return version(b) >= version(a) ? b : a;
+        }
+        return da.isAfter(db) ? a : b;
+    }
+
+    private static int version(AstockDividend row) {
+        return row.getDataVersion() == null ? 0 : row.getDataVersion();
+    }
+
     /** 去掉多余的小数 0，便于人读。 */
     private static String plain(BigDecimal value) {
         return value.stripTrailingZeros().toPlainString();

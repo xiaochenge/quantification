@@ -3,7 +3,9 @@ package com.quantification.astock.rule;
 import com.quantification.astock.AstockProperties;
 import com.quantification.astock.entity.AstockDividend;
 import com.quantification.astock.entity.AstockFinancial;
+import com.quantification.astock.rule.AstockDividendMath.Stability;
 import com.quantification.astock.rule.AstockDividendMath.YearDividend;
+import com.quantification.astock.rule.AstockDividendMath.YearPlan;
 import com.quantification.astock.model.AstockRuleCode;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -88,6 +90,13 @@ public class AstockRuleEngine {
         List<AstockRuleOutcome> outcomes = new ArrayList<>();
 
         // ---------------- A 分红 ----------------
+        // 上市不足 5 年时按实际完整年度数放宽（E3 只要求 ≥4 年），
+        // 否则"上市 4 年"的公司在 A1/A2 上永远过不了，等于把 E3 的放宽架空。
+        long listedYears = listDate == null ? 0 : ChronoUnit.YEARS.between(listDate, asOf);
+        int requiredYears = (int) Math.min(rules.dividendStreakYears(), Math.max(4, listedYears));
+        int requiredDpsYears = (int) Math.min(rules.dpsLookbackYears(), Math.max(4, listedYears));
+        Map<Integer, YearPlan> plans = AstockDividendMath.plansByYear(dividends);
+
         // A1 连续现金分红年数：除了"连续够长"，还要求最近两个年度真的派过现 ——
         // 否则一家 2022 年就停发的公司，会把 2018-2022 连续 5 年当成"通过"，
         // 再配上几年前的 DPS 算出的假高股息，就会变成假入池（实测踩过：振东制药/万科）。
@@ -99,23 +108,33 @@ public class AstockRuleEngine {
             outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.A1_DIVIDEND_STREAK,
                     "最近两个年度（" + (asOfYear - 2) + "~" + asOfYear + "）均未派现，视为已停止分红"));
         } else {
-            outcomes.add(streak >= rules.dividendStreakYears()
+            outcomes.add(streak >= requiredYears
                     ? AstockRuleOutcome.pass(AstockRuleCode.A1_DIVIDEND_STREAK,
-                            streak + " 年连续现金分红（阈值 ≥" + rules.dividendStreakYears() + "）")
+                            streak + " 年连续现金分红（阈值 ≥" + requiredYears + "）")
                     : AstockRuleOutcome.fail(AstockRuleCode.A1_DIVIDEND_STREAK,
-                            "连续现金分红仅 " + streak + " 年（阈值 ≥" + rules.dividendStreakYears() + "）"));
+                            "连续现金分红仅 " + streak + " 年（阈值 ≥" + requiredYears + "）"));
         }
 
-        AstockDividendMath.dpsChangePct(byYear, asOfYear, 3)
-                .ifPresentOrElse(change -> outcomes.add(
-                                change.compareTo(BigDecimal.valueOf(rules.dpsChangeMin())) >= 0
-                                        ? AstockRuleOutcome.pass(AstockRuleCode.A2_DPS_CHANGE,
-                                                "近 3 年 DPS 变化 " + change.toPlainString() + "%")
-                                        : AstockRuleOutcome.fail(AstockRuleCode.A2_DPS_CHANGE,
-                                                "近 3 年 DPS 下降 " + change.toPlainString() + "%（阈值 ≥"
-                                                        + rules.dpsChangeMin() + "%）")),
-                        () -> outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.A2_DPS_CHANGE,
-                                "近 3 年 DPS 数据不足")));
+        // A2 分红稳定性：倒查 N 年，不许忽高忽低/突击分红，允许小幅回落（默认 20% 以内）。
+        AstockDividendMath.stability(plans, asOfYear - 1, requiredDpsYears)
+                .ifPresentOrElse(stability -> {
+                    String sequence = dpsSequence(stability);
+                    if (stability.worstDropPct().compareTo(BigDecimal.valueOf(rules.dpsDropMinPct())) < 0) {
+                        outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.A2_DPS_CHANGE,
+                                "DPS 单年回落过大（最低降到上年的 " + stability.worstDropPct().toPlainString()
+                                        + "%，阈值 ≥" + rules.dpsDropMinPct() + "%）：" + sequence));
+                    } else if (stability.spanPct().compareTo(BigDecimal.valueOf(rules.dpsSpanMaxPct())) > 0) {
+                        outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.A2_DPS_CHANGE,
+                                "DPS 忽高忽低（" + stability.years() + " 年极差 " + stability.spanPct().toPlainString()
+                                        + "% > " + rules.dpsSpanMaxPct() + "%）：" + sequence));
+                    } else {
+                        outcomes.add(AstockRuleOutcome.pass(AstockRuleCode.A2_DPS_CHANGE,
+                                "近 " + stability.years() + " 年 DPS 稳定：" + sequence
+                                        + (stability.jumpSuspicious()
+                                        ? "；单年涨幅超 " + rules.dpsJumpMaxPct() + "%，疑似突击分红（仅提示）" : "")));
+                    }
+                }, () -> outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.A2_DPS_CHANGE,
+                        "近 " + requiredDpsYears + " 年分红数据不连续，无法判断稳定性")));
 
         // A3 分红率：取最近完整年度（LF），>100% 直接排除
         if (latestAnnual == null || byYear.get(latestAnnual.getReportPeriod().getYear()) == null) {
@@ -206,12 +225,28 @@ public class AstockRuleEngine {
                             "上市仅 " + years + " 年（阈值 ≥" + rules.listedYearsMin() + "）"));
         }
 
+        // E7 扣非为负 = 主业实质亏损，直接排除（不再看 D3）
+        addDeductedLoss(outcomes, latest);
+
         for (AstockRuleCode code : new AstockRuleCode[]{AstockRuleCode.E4_PLEDGE_RATIO,
                 AstockRuleCode.E5_INVESTIGATION}) {
             outcomes.add(AstockRuleOutcome.unchecked(code, "v1 无免费数据源，需人工核验"));
         }
 
         return AstockAdmission.of(outcomes);
+    }
+
+    /** 把逐年 DPS 拼成人读序列（如 "2021 1 → 2022 1 → ..."），进邮件正文。 */
+    private static String dpsSequence(Stability stability) {
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < stability.yearList().size(); i++) {
+            if (text.length() > 0) {
+                text.append(" → ");
+            }
+            text.append(stability.yearList().get(i)).append(" ")
+                    .append(stability.dps().get(i).stripTrailingZeros().toPlainString());
+        }
+        return text.toString();
     }
 
     // ------------------------------------------------------------------
@@ -496,26 +531,92 @@ public class AstockRuleEngine {
                                 : "最新净利润同比 " + latestYoy.setScale(2, RoundingMode.HALF_UP) + "%"));
     }
 
-    /** D3：经营现金流/净利润连续 2 期 < 0.8 失效。 */
+    /**
+     * D3：经营现金流 / 扣非净利润 —— <b>同报告期</b>、连续 2 年低于 0.8 才失效。
+     *
+     * <p><b>为什么必须"同报告期"比</b>：这个指标季节性极强。制造业普遍年底集中回款，
+     * 一季报/半年报/三季报的累计经营现金流天然偏低，到年报才回到 1 附近。
+     * 凌霄泵业实测：2026Q1 −0.01、2026H1 0.47、2026Q3 0.73、2025 年报 1.01 ——
+     * 若把不同报告期连着数，任何正常公司每季度都会被判"连续偏低"（2026-12 实测误杀凌霄）。
+     * 改成"三季报 vs 三季报、年报 vs 年报"后：2026Q3 0.73 ❌、2025Q3 0.89 ✅ → 中断，判通过。
+     *
+     * <p><b>为什么分母用扣非净利润</b>：归母净利润含卖资产、政府补助等一次性收益，
+     * 那部分不产生经营现金流，会把比值放大或缩小；扣非才是主业真实口径。
+     *
+     * <p>扣非为负的公司不在这条规则里判负 —— 那属于 E7（主业实质亏损，直接排除）。
+     */
     private void addOcfToNpTrend(List<AstockRuleOutcome> outcomes, List<AstockFinancial> usable) {
+        if (usable.isEmpty()) {
+            outcomes.add(AstockRuleOutcome.unchecked(AstockRuleCode.D3_OCF_TO_NP_TREND, "无财务数据"));
+            return;
+        }
+        AstockFinancial latest = usable.get(0);
+        int month = latest.getReportPeriod().getMonthValue();
+        // usable 已按报告期倒序，这里只留与最新一期同月份的（年报对年报、三季报对三季报）
+        List<AstockFinancial> samePeriod = usable.stream()
+                .filter(p -> p.getReportPeriod().getMonthValue() == month)
+                .limit(4)
+                .toList();
         int consecutive = 0;
-        for (AstockFinancial p : usable) {
-            if (p.getOcfToNetProfit() == null) {
-                break;
+        StringBuilder failing = new StringBuilder();
+        String latestRatio = null;
+        for (AstockFinancial p : samePeriod) {
+            BigDecimal ocf = p.getOcf();
+            BigDecimal deducted = p.getDeductedNetProfit();
+            String year = String.valueOf(p.getReportPeriod().getYear());
+            if (ocf == null || deducted == null || deducted.signum() <= 0) {
+                // 缺数据或扣非为负：本规则不判负，留 UNCHECKED 给人工看
+                outcomes.add(AstockRuleOutcome.unchecked(AstockRuleCode.D3_OCF_TO_NP_TREND,
+                        year + " 期经营现金流或扣非净利润缺失/为负，无法做同口径同比"));
+                return;
             }
-            if (p.getOcfToNetProfit().compareTo(BigDecimal.valueOf(rules.ocfToNpFail())) < 0) {
+            BigDecimal ratio = ocf.divide(deducted, 2, RoundingMode.HALF_UP);
+            if (latestRatio == null) {
+                latestRatio = ratio.toPlainString();
+            }
+            if (ratio.compareTo(BigDecimal.valueOf(rules.ocfToNpFail())) < 0) {
                 consecutive++;
+                if (failing.length() > 0) {
+                    failing.append(" → ");
+                }
+                failing.append(year).append(" ").append(ratio.toPlainString());
             } else {
                 break;
             }
         }
-        outcomes.add(consecutive >= rules.ocfToNpFailPeriods()
-                ? AstockRuleOutcome.fail(AstockRuleCode.D3_OCF_TO_NP_TREND,
-                        "OCF/净利润连续 " + consecutive + " 期低于 " + rules.ocfToNpFail())
-                : AstockRuleOutcome.pass(AstockRuleCode.D3_OCF_TO_NP_TREND,
-                        usable.isEmpty() || usable.get(0).getOcfToNetProfit() == null ? "数据缺失（不单独判失效）"
-                                : "最新 OCF/净利润 " + usable.get(0).getOcfToNetProfit().setScale(2,
-                                        RoundingMode.HALF_UP)));
+        String periodName = month == 12 ? "年报" : month + " 月报告期";
+        if (samePeriod.size() < rules.ocfToNpFailPeriods()) {
+            outcomes.add(AstockRuleOutcome.unchecked(AstockRuleCode.D3_OCF_TO_NP_TREND,
+                    "同报告期仅 " + samePeriod.size() + " 期，不足以判断连续趋势"));
+        } else if (consecutive >= rules.ocfToNpFailPeriods()) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.D3_OCF_TO_NP_TREND,
+                    periodName + "口径 OCF/扣非连续 " + consecutive + " 年低于 " + rules.ocfToNpFail()
+                            + "：" + failing));
+        } else {
+            outcomes.add(AstockRuleOutcome.pass(AstockRuleCode.D3_OCF_TO_NP_TREND,
+                    periodName + "口径最新 OCF/扣非 " + latestRatio + "（未连续 "
+                            + rules.ocfToNpFailPeriods() + " 年低于 " + rules.ocfToNpFail() + "）"));
+        }
+    }
+
+    /**
+     * E7：扣非归母净利润 ≤ 0 直接排除。
+     *
+     * <p>扣非为负 = 剔除一次性损益后主业在亏钱。这类公司即使账面归母净利润为正、
+     * 股息率算出来很高，也是靠卖资产/补贴撑着，不属于"能持续分红"的类型，
+     * 按你的要求直接不看（不需要再走 D3）。
+     */
+    private void addDeductedLoss(List<AstockRuleOutcome> outcomes, AstockFinancial latest) {
+        if (latest == null || latest.getDeductedNetProfit() == null) {
+            outcomes.add(AstockRuleOutcome.unchecked(AstockRuleCode.E7_DEDUCTED_LOSS,
+                    "最新一期扣非净利润缺失，需人工核验"));
+            return;
+        }
+        outcomes.add(latest.getDeductedNetProfit().signum() > 0
+                ? AstockRuleOutcome.pass(AstockRuleCode.E7_DEDUCTED_LOSS,
+                        "扣非净利润 " + yi(latest.getDeductedNetProfit()))
+                : AstockRuleOutcome.fail(AstockRuleCode.E7_DEDUCTED_LOSS,
+                        "扣非净利润为负（" + yi(latest.getDeductedNetProfit()) + "），主业实质亏损"));
     }
 
     /** D4：最近 3 年年报 ROE 斜率向下且低于 10% → 失效。 */

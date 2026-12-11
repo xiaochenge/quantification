@@ -5,6 +5,7 @@ import com.quantification.astock.model.AstockRawRows.BalanceRow;
 import com.quantification.astock.model.AstockRawRows.CashflowRow;
 import com.quantification.astock.model.AstockRawRows.DividendPlan;
 import com.quantification.astock.model.AstockRawRows.IndicatorRow;
+import com.quantification.astock.model.AstockRawRows.IncomeRow;
 import com.quantification.astock.model.AstockRawRows.QuoteSnapshot;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -358,6 +359,83 @@ public class AstockEastMoneyClient {
                 continue;
             }
             rows.add(new CashflowRow(period, dec(row, "NETCASH_OPERATE"), dec(row, "CONSTRUCT_LONG_ASSET")));
+        }
+        return rows;
+    }
+
+    /**
+     * 轻量探测：这只股票<b>最新一期的报告期</b>是什么（业绩报表接口，单只约 2KB）。
+     *
+     * <p><b>为什么需要它</b>：财报可能提前披露。如果只在"法定截止日"才去查，
+     * 一家 10 月初就出了三季报的公司，要等到 10 月底才会被纳入判定，中间两三周的好买点就错过了。
+     * 每天对观察池跑一次这个探测（2KB/只），发现报告期变新了才去拉 4 个详情接口。
+     *
+     * @param stockCode 6 位代码
+     * @return 最新报告期与公告日；接口没数据时返回 null
+     * @throws AstockDataException 拉取失败
+     */
+    public LatestReport fetchLatestReport(String stockCode) {
+        String filter = "(SECURITY_CODE=\"" + stockCode + "\")";
+        String url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+                + "?reportName=RPT_LICO_FN_CPD&columns=SECURITY_CODE,REPORTDATE,NOTICE_DATE"
+                + "&pageNumber=1&pageSize=1&sortColumns=REPORTDATE&sortTypes=-1"
+                + "&filter=" + encode(filter);
+        JsonNode root = getJson(url);
+        JsonNode data = root.path("result").path("data");
+        if (!data.isArray() || data.isEmpty()) {
+            return null;
+        }
+        JsonNode row = data.get(0);
+        LocalDate period = readDatetimeDate(row, "REPORTDATE");
+        if (period == null) {
+            return null;
+        }
+        return new LatestReport(period, readDatetimeDate(row, "NOTICE_DATE"));
+    }
+
+    /**
+     * 最新报告期的探测结果。
+     *
+     * @param reportPeriod 最新报告期（如 2026-09-30）
+     * @param noticeDate   该报告期的公告日（可能为空）
+     */
+    public record LatestReport(LocalDate reportPeriod, LocalDate noticeDate) {
+    }
+
+    /**
+     * 拉一只股票的利润表要点（全部报告期，实测回溯到 2014 年、约 47 期）。
+     *
+     * <p><b>与 fetchIndicators 的分工</b>：主要指标接口只给 9 期（且无法翻页），
+     * 够做"最新一期"，不够做"同报告期 4 年同比"；这里补的是<b>深度</b>。
+     * 两边都有的报告期以指标接口为准（它有毛利率、ROE 等比率），
+     * 这里只负责补指标接口覆盖不到的老报告期。
+     *
+     * @param stockCode 6 位代码
+     * @return 利润表要点（报告期倒序）
+     * @throws AstockDataException 拉取失败
+     */
+    public List<IncomeRow> fetchIncomeStatements(String stockCode) {
+        List<IncomeRow> rows = new ArrayList<>();
+        String filter = "(SECURITY_CODE=\"" + stockCode + "\")";
+        String url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+                + "?reportName=RPT_DMSK_FN_INCOME&columns=ALL"
+                + "&pageNumber=1&pageSize=200&sortColumns=REPORT_DATE&sortTypes=-1"
+                + "&filter=" + encode(filter);
+        JsonNode root = getJson(url);
+        JsonNode data = root.path("result").path("data");
+        if (!data.isArray()) {
+            return rows;
+        }
+        for (JsonNode row : data) {
+            LocalDate period = readDatetimeDate(row, "REPORT_DATE");
+            if (period == null) {
+                continue;
+            }
+            rows.add(new IncomeRow(period,
+                    dec(row, "TOTAL_OPERATE_INCOME"),
+                    dec(row, "PARENT_NETPROFIT"),
+                    dec(row, "DEDUCT_PARENT_NETPROFIT"),
+                    readDatetimeDate(row, "NOTICE_DATE")));
         }
         return rows;
     }

@@ -200,4 +200,114 @@ class AstockDividendMathTest {
                 AstockDividendMath.byYear(List.of(implemented, stable)), new BigDecimal("1.00"), 2026))
                 .isEmpty();
     }
+
+    // ------------------------------------------------------------------
+    // 前瞻口径（2026-12-11 v0.3）：当年预测 DPS + 5 年稳定性
+    // ------------------------------------------------------------------
+
+    @Test
+    @DisplayName("预测 DPS：2025 中期 0.3 + 年终 0.5 = 0.8；2026 中期已公告 0.3、年终未公告 → 仍 0.8")
+    void forecastCarriesMissingComponentFromLastYear() {
+        List<AstockDividend> rows = List.of(
+                plan(2025, 6, "0.30", "实施分配"),
+                plan(2025, 12, "0.50", "实施分配"),
+                plan(2026, 6, "0.30", "董事会决议通过"));
+        Map<Integer, AstockDividendMath.YearPlan> plans = AstockDividendMath.plansByYear(rows);
+
+        assertThat(AstockDividendMath.forecastDps(plans, 2026).orElseThrow())
+                .as("年终未公告 → 沿用 2025 的年终 0.5")
+                .isEqualByComparingTo("0.80");
+    }
+
+    @Test
+    @DisplayName("预测 DPS：2026 什么都没公告 → 沿用 2025 全年 0.8")
+    void forecastFallsBackToLastFullYear() {
+        List<AstockDividend> rows = List.of(
+                plan(2025, 6, "0.30", "实施分配"),
+                plan(2025, 12, "0.50", "实施分配"));
+        Map<Integer, AstockDividendMath.YearPlan> plans = AstockDividendMath.plansByYear(rows);
+
+        assertThat(AstockDividendMath.forecastDps(plans, 2026).orElseThrow()).isEqualByComparingTo("0.80");
+    }
+
+    @Test
+    @DisplayName("预测 DPS：2026 中期提高到 0.4，年终未公告 → 0.4 + 0.5 = 0.9")
+    void forecastUsesAnnouncedComponentEvenIfNotImplemented() {
+        List<AstockDividend> rows = List.of(
+                plan(2025, 6, "0.30", "实施分配"),
+                plan(2025, 12, "0.50", "实施分配"),
+                plan(2026, 6, "0.40", "股东大会通过"));
+        Map<Integer, AstockDividendMath.YearPlan> plans = AstockDividendMath.plansByYear(rows);
+
+        assertThat(AstockDividendMath.forecastDps(plans, 2026).orElseThrow())
+                .as("公告即算，不看是否实施")
+                .isEqualByComparingTo("0.90");
+    }
+
+    @Test
+    @DisplayName("预测 DPS：金额为 0 的「预披露」占位行视为未公告，不能把中期当 0")
+    void placeholderRowIsNotAnnouncement() {
+        List<AstockDividend> rows = List.of(
+                plan(2025, 12, "0.50", "实施分配"),
+                plan(2026, 6, "0", "预披露"));
+        Map<Integer, AstockDividendMath.YearPlan> plans = AstockDividendMath.plansByYear(rows);
+
+        assertThat(AstockDividendMath.forecastDps(plans, 2026).orElseThrow())
+                .as("2026 中期是占位行 → 视为未公告 → 沿用 2025（中期 0 + 年终 0.5）")
+                .isEqualByComparingTo("0.50");
+    }
+
+    @Test
+    @DisplayName("稳定性：0.5/0.52/0.53/0.5/0.55 这种小幅回落可以通过")
+    void smallFluctuationIsStable() {
+        List<AstockDividend> rows = List.of(
+                plan(2021, 12, "0.50", "实施分配"),
+                plan(2022, 12, "0.52", "实施分配"),
+                plan(2023, 12, "0.53", "实施分配"),
+                plan(2024, 12, "0.50", "实施分配"),
+                plan(2025, 12, "0.55", "实施分配"));
+
+        AstockDividendMath.Stability stability = AstockDividendMath
+                .stability(AstockDividendMath.plansByYear(rows), 2025, 5).orElseThrow();
+
+        assertThat(stability.worstDropPct()).as("最差一年 0.50/0.53=94.34%").isGreaterThanOrEqualTo(new BigDecimal("80"));
+        assertThat(stability.spanPct()).as("极差 (0.55-0.50)/0.55=9.09%").isLessThanOrEqualTo(new BigDecimal("40"));
+        assertThat(stability.jumpSuspicious()).isFalse();
+    }
+
+    @Test
+    @DisplayName("稳定性：忽高忽低（1.0 → 2.0 → 1.0）因极差 50% 判不稳定")
+    void volatileDpsIsUnstable() {
+        List<AstockDividend> rows = List.of(
+                plan(2023, 12, "1.00", "实施分配"),
+                plan(2024, 12, "2.00", "实施分配"),
+                plan(2025, 12, "1.00", "实施分配"));
+
+        AstockDividendMath.Stability stability = AstockDividendMath
+                .stability(AstockDividendMath.plansByYear(rows), 2025, 3).orElseThrow();
+
+        assertThat(stability.spanPct()).as("(2.00-1.00)/2.00=50%").isGreaterThan(new BigDecimal("40"));
+    }
+
+    @Test
+    @DisplayName("稳定性：中间缺一年就返回空（不许跳着年比）")
+    void gapYearYieldsEmpty() {
+        List<AstockDividend> rows = List.of(
+                plan(2022, 12, "1.00", "实施分配"),
+                plan(2024, 12, "1.00", "实施分配"),
+                plan(2025, 12, "1.00", "实施分配"));
+
+        assertThat(AstockDividendMath.stability(AstockDividendMath.plansByYear(rows), 2025, 4)).isEmpty();
+    }
+
+    /** 构造一条分红方案（指定报告期月份、DPS、进度）。 */
+    private static AstockDividend plan(int year, int month, String dps, String status) {
+        AstockDividend row = AstockTestSupport.dividend(year, 0, 0, 1.27);
+        row.setReportPeriod(LocalDate.of(year, month, month == 12 ? 31 : 30));
+        row.setPlanNoticeDate(LocalDate.of(year, month, 28));
+        row.setDpsCash(new BigDecimal(dps));
+        row.setPlanStatus(status);
+        row.setImplementedAt("实施分配".equals(status) ? LocalDateTime.of(year + 1, 5, 18, 0, 0) : null);
+        return row;
+    }
 }

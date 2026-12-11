@@ -327,7 +327,7 @@
 
 | 表 | 作用 | 唯一键 |
 | --- | --- | --- |
-| `astock_dividend` | 分红记录（每股票每报告期一行）。`dps_cash` 是税前每股现金分红（公告"10派X元"→X/10，送转不计入）；`plan_status` 区分预案/实施；`ex_date` 用于除权期冻结 | `(stock_code, report_year, plan_type)` |
+| `astock_dividend` | 分红记录（每股票每报告期一行）。`dps_cash` 是税前每股现金分红（公告"10派X元"→X/10，送转不计入）；`plan_status` 区分预案/实施；`ex_date` 用于除权期冻结 | `(stock_code, report_period, plan_notice_date)`（V11 起；此前是 `(stock_code, report_year, plan_type)`，会把同一报告期的多条方案合并成一条） |
 | `astock_financial` | 财务快照，**版本化**（`data_version`）：财报更正后追加新版本，旧版本留着复现"当时为什么判进/判出" | `(stock_code, report_period, data_version)` |
 | `astock_quote` | 每日行情与派生值。`price_time` 区分 11:30（推送用）与 15:00；`dividend_yield` = `dps_used / close`；`in_pool` 记录当日池子构成 | `(stock_code, trade_date, price_time)` |
 | `astock_pool_event` | 池子事件，**只追加**。当前状态 = 每只股票最新一条事件；`confirmed` = 后台点过「已接收」 | `(stock_code, event_time)` |

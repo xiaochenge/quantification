@@ -7,13 +7,17 @@ import com.quantification.astock.mapper.AstockFinancialMapper;
 import com.quantification.astock.model.AstockRawRows.BalanceRow;
 import com.quantification.astock.model.AstockRawRows.CashflowRow;
 import com.quantification.astock.model.AstockRawRows.IndicatorRow;
+import com.quantification.astock.model.AstockRawRows.IncomeRow;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -35,11 +39,23 @@ public class AstockFinancialService {
 
     private static final Logger log = LoggerFactory.getLogger(AstockFinancialService.class);
 
-    /** 缓存超过这么多天就认为可能有新报告期，需要重拉（季报 4/8/10 月底披露）。 */
-    private static final int STALE_DAYS = 100;
+    /**
+     * 兜底重拉窗口（天）。
+     *
+     * <p>新报告的发现由 {@link #probeLatestReport} 每天轻量探测负责（2KB/只），
+     * 这里只兜住两种情况：① 探测接口临时不可用；② 财报更正/重述（报告期没变、数字变了）。
+     * 所以窗口可以放长到 180 天，不必每 100 天把所有股票重拉一遍。
+     */
+    private static final int STALE_DAYS = 180;
 
     /** 一条完整财务序列至少该有的报告期数（约 5 年年报 + 若干季报）；低于它视为数据不完整。 */
     private static final int MIN_PERIODS = 10;
+
+    /**
+     * 深度历史回看年数（6）：够「同报告期 4 年同比」（最新 + 前 3 年）和「5 年年报累计」，
+     * 又不至于把十年前的报告期灌进库。
+     */
+    private static final int HISTORY_YEARS = 6;
 
     /** 财务数据访问。 */
     private final AstockFinancialMapper financialMapper;
@@ -104,6 +120,45 @@ public class AstockFinancialService {
     }
 
     /**
+     * 轻量探测这只股票的最新报告期（财报可能提前披露，不能等到法定截止日才查）。
+     *
+     * @param stockCode 6 位代码
+     * @return 最新报告期；接口没数据或调用失败时返回 null（调用方退回 {@link #needsRefresh} 兜底）
+     */
+    public LocalDate probeLatestReport(String stockCode) {
+        try {
+            AstockEastMoneyClient.LatestReport latest = client.fetchLatestReport(stockCode);
+            return latest == null ? null : latest.reportPeriod();
+        } catch (RuntimeException e) {
+            log.warn("探测 {} 最新报告期失败，退回按时间兜底：{}", stockCode, e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * 探测到的报告期是否比库里已缓存的更新。
+     *
+     * @param cached      已缓存的报告期（报告期倒序）
+     * @param probePeriod 探测到的最新报告期
+     * @return true = 有更新的报告，需要拉详情
+     */
+    public boolean hasNewerReport(List<AstockFinancial> cached, LocalDate probePeriod) {
+        if (probePeriod == null) {
+            return false;
+        }
+        if (cached == null || cached.isEmpty()) {
+            return true;
+        }
+        // 不能假设调用方给的顺序：取最大报告期，否则列表未排序时会天天判"有新报告"、白拉接口
+        LocalDate latest = cached.stream()
+                .map(AstockFinancial::getReportPeriod)
+                .filter(java.util.Objects::nonNull)
+                .max(Comparator.naturalOrder())
+                .orElse(null);
+        return latest == null || probePeriod.isAfter(latest);
+    }
+
+    /**
      * 拉一只股票的财务并落库（三张表按报告期合并）。
      *
      * @param stockCode 6 位代码
@@ -119,6 +174,22 @@ public class AstockFinancialService {
                 .collect(Collectors.toMap(BalanceRow::reportPeriod, b -> b, (a, b) -> a));
         Map<LocalDate, CashflowRow> cashflows = client.fetchCashflows(stockCode).stream()
                 .collect(Collectors.toMap(CashflowRow::reportPeriod, c -> c, (a, b) -> a));
+        Map<LocalDate, IncomeRow> incomes = client.fetchIncomeStatements(stockCode).stream()
+                .collect(Collectors.toMap(IncomeRow::reportPeriod, i -> i, (a, b) -> a));
+        Map<LocalDate, IndicatorRow> indicatorByPeriod = indicators.stream()
+                .collect(Collectors.toMap(IndicatorRow::reportPeriod, i -> i, (a, b) -> a));
+
+        // 报告期集合 = 指标接口 ∪ 利润表（限最近 HISTORY_YEARS 年）。
+        // 为什么要并利润表：指标接口每种 type 只给 9 期，D3「同报告期 4 年同比」拿不到 3 年前的数；
+        // 利润表接口一次给 40+ 期，补的就是这段深度。
+        LocalDate newest = indicators.stream().map(IndicatorRow::reportPeriod)
+                .max(Comparator.naturalOrder()).orElseThrow();
+        LocalDate cutoff = newest.minusYears(HISTORY_YEARS);
+        Set<LocalDate> periods = new TreeSet<>(Comparator.reverseOrder());
+        indicators.forEach(indicator -> periods.add(indicator.reportPeriod()));
+        incomes.keySet().stream()
+                .filter(period -> !period.isBefore(cutoff))
+                .forEach(periods::add);
 
         Map<LocalDate, AstockFinancial> cachedByPeriod = new HashMap<>();
         if (cached != null) {
@@ -128,9 +199,9 @@ public class AstockFinancialService {
         }
 
         int written = 0;
-        for (IndicatorRow indicator : indicators) {
-            LocalDate period = indicator.reportPeriod();
-            AstockFinancial entity = merge(stockCode, indicator, balances.get(period), cashflows.get(period));
+        for (LocalDate period : periods) {
+            AstockFinancial entity = merge(stockCode, period, indicatorByPeriod.get(period),
+                    balances.get(period), cashflows.get(period), incomes.get(period));
             AstockFinancial old = cachedByPeriod.get(period);
             if (old == null) {
                 entity.setDataVersion(1);
@@ -158,22 +229,40 @@ public class AstockFinancialService {
      *   <li>OCF 优先用现金流量表，缺失时留空（不猜）。</li>
      * </ul>
      */
-    private static AstockFinancial merge(String stockCode, IndicatorRow indicator, BalanceRow balance,
-                                          CashflowRow cashflow) {
+    private static AstockFinancial merge(String stockCode, LocalDate period, IndicatorRow indicator,
+                                         BalanceRow balance, CashflowRow cashflow, IncomeRow income) {
         AstockFinancial entity = new AstockFinancial();
         entity.setStockCode(stockCode);
-        entity.setReportPeriod(indicator.reportPeriod());
-        entity.setReportType(indicator.reportType());
-        entity.setAnnounceDate(indicator.announceDate());
-        entity.setRevenue(indicator.revenue());
-        entity.setRevenueYoy(indicator.revenueYoy());
-        entity.setNetProfit(indicator.netProfit());
-        entity.setNetProfitYoy(indicator.netProfitYoy());
-        entity.setDeductedNetProfit(indicator.deductedNetProfit());
-        entity.setGrossMargin(indicator.grossMargin());
-        entity.setRoe(indicator.roe());
-        entity.setOcfToNetProfit(indicator.ocfToNetProfit());
-        entity.setDebtRatio(indicator.debtRatio());
+        entity.setReportPeriod(period);
+        entity.setReportType(indicator != null ? indicator.reportType() : reportTypeOf(period));
+        entity.setAnnounceDate(indicator != null
+                ? indicator.announceDate()
+                : (income == null ? null : income.announceDate()));
+
+        // 指标接口覆盖到的报告期以它为准（它有毛利率/ROE 等比率）；
+        // 覆盖不到的老报告期用利润表补营收/净利/扣非 —— 只要够 D3 做同报告期同比就行。
+        if (indicator != null) {
+            entity.setRevenue(indicator.revenue());
+            entity.setRevenueYoy(indicator.revenueYoy());
+            entity.setNetProfit(indicator.netProfit());
+            entity.setNetProfitYoy(indicator.netProfitYoy());
+            entity.setDeductedNetProfit(indicator.deductedNetProfit());
+            entity.setGrossMargin(indicator.grossMargin());
+            entity.setRoe(indicator.roe());
+            entity.setOcfToNetProfit(indicator.ocfToNetProfit());
+            entity.setDebtRatio(indicator.debtRatio());
+        }
+        if (income != null) {
+            if (entity.getRevenue() == null) {
+                entity.setRevenue(income.revenue());
+            }
+            if (entity.getNetProfit() == null) {
+                entity.setNetProfit(income.parentNetProfit());
+            }
+            if (entity.getDeductedNetProfit() == null) {
+                entity.setDeductedNetProfit(income.deductedNetProfit());
+            }
+        }
         entity.setOcf(cashflow == null ? null : cashflow.ocf());
         entity.setCapex(cashflow == null ? null : cashflow.capex());
 
@@ -196,6 +285,17 @@ public class AstockFinancialService {
             }
         }
         return entity;
+    }
+
+    /** 报告期月份 → 报告类型（指标接口覆盖不到的老报告期用）。 */
+    private static String reportTypeOf(LocalDate period) {
+        return switch (period.getMonthValue()) {
+            case 3 -> "一季报";
+            case 6 -> "中报";
+            case 9 -> "三季报";
+            case 12 -> "年报";
+            default -> "其他";
+        };
     }
 
     /**

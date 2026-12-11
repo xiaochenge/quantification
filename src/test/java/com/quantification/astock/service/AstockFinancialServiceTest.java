@@ -57,4 +57,22 @@ class AstockFinancialServiceTest {
                 .as("10 期以上 + 最新一期才 2 个月 → 稳态不重拉")
                 .isFalse();
     }
+
+    @Test
+    @DisplayName("轻量探测：报告期和缓存一样就不拉详情（每天省掉 4 个接口）")
+    void probeSkipsWhenReportUnchanged() {
+        List<AstockFinancial> cached = new ArrayList<>(AstockTestSupport.lingxiaoPeriods(true));
+
+        assertThat(service.hasNewerReport(cached, LocalDate.of(2026, 9, 30))).isFalse();
+        assertThat(service.hasNewerReport(cached, LocalDate.of(2026, 12, 31))).isTrue();
+        assertThat(service.hasNewerReport(List.of(), LocalDate.of(2026, 9, 30))).isTrue();
+    }
+
+    @Test
+    @DisplayName("探测失败（null）不当作有新报告，交给时间兜底")
+    void probeFailureIsNotNewer() {
+        List<AstockFinancial> cached = new ArrayList<>(AstockTestSupport.lingxiaoPeriods(true));
+
+        assertThat(service.hasNewerReport(cached, null)).isFalse();
+    }
 }

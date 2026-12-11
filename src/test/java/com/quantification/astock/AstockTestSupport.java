@@ -34,8 +34,7 @@ public final class AstockTestSupport {
 
     /** 默认规则阈值。 */
     public static AstockProperties.Rules rules() {
-        return new AstockProperties.Rules(5, -5, 40, 95, 80, 1.0, 30, 0.9, 85, 10, 10, 10, 1.5, 50, 5,
-                5, 3, -15, 2, 0.8, 2, 10, 3);
+        return new AstockProperties.Rules(5, 5, 80, 40, 200, 40, 95, 80, 1.0, 30, 0.9, 85, 10, 10, 10, 1.5, 50, 4, 8, 3, -15, 2, 0.8, 2, 10, 3);
     }
 
     /**
