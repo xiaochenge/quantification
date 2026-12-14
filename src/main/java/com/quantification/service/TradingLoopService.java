@@ -270,13 +270,17 @@ public class TradingLoopService {
                 continue;
             }
             WatchCoin coin = coins.get(entry.getKey());
+            String reason;
             if (coin == null) {
                 // 该币已掉出监控篮子（成交额/折扣率掉出门槛）但仍持仓：照样平掉，
                 // 绝不能留成孤儿仓位——否则资金被锁死，新仓永远建不起来。
                 log.warn("调仓：{} 已掉出篮子但仍持仓，按平仓处理", entry.getKey());
                 coin = orphanCoin(entry.getKey());
+                reason = "掉出监控篮子（成交额/折扣率不达标）";
+            } else {
+                reason = closeReason(entry.getKey(), candidates);
             }
-            log.info("调仓：平掉 {}（不在目标仓位里）", coin.getBaseCoin());
+            log.info("调仓：平掉 {}（{}）", coin.getBaseCoin(), reason);
             executionService.closePosition(coin,
                     spotHoldings.getOrDefault(coin.getBaseCoin(), BigDecimal.ZERO),
                     perpHoldings.getOrDefault(coin.getFuturesSymbol(), BigDecimal.ZERO));
@@ -308,6 +312,24 @@ public class TradingLoopService {
                 continue;
             }
         }
+    }
+
+    /**
+     * 说明一只持仓为什么不在目标名单里（写进平仓日志，事后不用翻历史日志猜）。
+     *
+     * <p>注意：候选缺失（费率数据断档/样本不足）现在已经<b>不会</b>导致平仓了——
+     * 目标名单会保留仍在篮子里的持仓。所以这里主要用于区分"被换仓/超上限"与"掉出篮子"。
+     *
+     * @param symbol     永续交易对
+     * @param candidates 本轮费率候选
+     * @return 归因文本
+     */
+    private static String closeReason(String symbol, List<FundingAnalysisService.Candidate> candidates) {
+        boolean inCandidates = candidates.stream().anyMatch(c -> c.symbol().equals(symbol));
+        if (!inCandidates) {
+            return "本轮没有它的费率数据（数据断档/样本不足）";
+        }
+        return "被换仓或超出最大持仓数";
     }
 
     /**

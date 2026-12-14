@@ -13,9 +13,11 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -50,6 +52,17 @@ public class FundingRateService {
      */
     private static final int MAX_PAGES = 30;
 
+    /**
+     * 每次采集都回头重扫最近多少天的历史（缺口自愈窗口）。
+     *
+     * <p>以前"碰到库里已有的结算点就停"，运行中一旦中间断过档（停机、接口失败），
+     * 那个洞就<b>永远补不上</b>（只补最新的一段），直到某次平仓时顺手补拉才填上。
+     * 2026-11-08 实测：BTC 的 10 天窗口里只剩 9 个样本（门槛 10）→ 被移出候选 → 平仓。
+     * 改成"回看固定窗口、每页 INSERT IGNORE"，缺口在下一轮采集里自动补齐。
+     * 默认 12 天：必须 ≥ 策略窗口（`strategy.lookback-days`=10），否则策略仍会看到洞。
+     */
+    private final int historyRecheckDays;
+
     private final BitgetPublicClient bitget;
     private final WatchCoinMapper watchCoinMapper;
     private final FundingRateHistoryMapper historyMapper;
@@ -58,7 +71,9 @@ public class FundingRateService {
     public FundingRateService(BitgetPublicClient bitget,
                               WatchCoinMapper watchCoinMapper,
                               FundingRateHistoryMapper historyMapper,
-                              FundingRateCurrentMapper currentMapper) {
+                              FundingRateCurrentMapper currentMapper,
+                              @Value("${collector.history-recheck-days:12}") int historyRecheckDays) {
+        this.historyRecheckDays = historyRecheckDays;
         this.bitget = bitget;
         this.watchCoinMapper = watchCoinMapper;
         this.historyMapper = historyMapper;
@@ -106,10 +121,11 @@ public class FundingRateService {
     /**
      * 采集单个币种的历史费率。
      *
-     * <p>核心：<b>从新到旧逐页拉取，一旦碰到库里已有的结算点就停</b>。这样：
+     * <p>核心：<b>从新到旧逐页拉取，翻满"回看窗口"（{@code collector.history-recheck-days}，默认 12 天）就停</b>。这样：
      * <ul>
      *   <li>首次采集（库里没有该币）会一路翻到接口的 90 天边界；</li>
-     *   <li>暂停再启动时，只把"库中最新的结算点之后"这段补回来，<b>中间不断档</b>，也不重复拉旧数据；</li>
+     *   <li>每轮都重扫最近 12 天：中间断过档（停机、接口失败）也能<b>自愈</b>，
+     *       不会出现"库里缺 11-03~11-07、之后永远补不上"的洞；</li>
      *   <li>库里的老数据原样保留——接口只给 90 天，但本地表从不删除，最早那批 90 天记录继续存在。</li>
      * </ul>
      *
@@ -121,29 +137,52 @@ public class FundingRateService {
      */
     private int collectHistoryFor(String symbol, String category) {
         int saved = 0;
-        LocalDateTime latestStored = historyMapper.latestFundingTime(symbol);
+        LocalDateTime recheckFrom = LocalDateTime.now(ZONE).minusDays(historyRecheckDays);
         for (int page = 1; page <= MAX_PAGES; page++) {
             List<FundingRatePoint> points = bitget.historyFundingRate(category, symbol, PAGE_SIZE, page);
             if (points.isEmpty()) {
                 break;
             }
-            boolean reachedExisting = false;
+            List<FundingRateHistory> rows = new ArrayList<>();
+            List<LocalDateTime> times = new ArrayList<>();
             for (FundingRatePoint point : points) {
                 FundingRateHistory row = toHistoryEntity(symbol, category, point);
-                // 接口按结算时间从新到旧返回：一旦碰到库里已有（或更早）的结算点，
-                // 说明后面的全是老数据，停止翻页。
-                if (latestStored != null && row.getFundingTime() != null
-                        && !row.getFundingTime().isAfter(latestStored)) {
-                    reachedExisting = true;
-                    break;
-                }
-                saved += historyMapper.insertIgnore(row);
+                rows.add(row);
+                times.add(row.getFundingTime());
             }
-            if (reachedExisting || points.size() < PAGE_SIZE) {
+            // 接口按结算时间从新到旧返回：一旦翻到"比回看窗口更早"的结算点就停。
+            // 与旧实现的区别：不再因为"碰到库里已有"就停——那样中间的洞永远补不上。
+            // INSERT IGNORE + (symbol, funding_time) 唯一键保证重复读到的老数据被跳过。
+            int stopAt = firstIndexAtOrBefore(times, recheckFrom);
+            int limit = stopAt >= 0 ? stopAt : rows.size();
+            for (int i = 0; i < limit; i++) {
+                saved += historyMapper.insertIgnore(rows.get(i));
+            }
+            if (stopAt >= 0 || points.size() < PAGE_SIZE) {
                 break;
             }
         }
         return saved;
+    }
+
+    /**
+     * 这一页里第一条"不晚于回看起点"的记录下标（-1 表示整页都还在窗口内）。
+     *
+     * <p>从新到旧排列，找到它就可以停止翻页；抽成纯函数是为了单测能钉住
+     * "缺口自愈不再因为碰到已有数据而提前停"这条行为。
+     *
+     * @param times       按结算时间从新到旧排列的结算点时间（允许 null）
+     * @param recheckFrom 回看起点（包含）
+     * @return 首个 ≤ recheckFrom 的下标；没有则 -1
+     */
+    static int firstIndexAtOrBefore(List<LocalDateTime> times, LocalDateTime recheckFrom) {
+        for (int i = 0; i < times.size(); i++) {
+            LocalDateTime time = times.get(i);
+            if (time != null && !time.isAfter(recheckFrom)) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     /**

@@ -187,4 +187,33 @@ class SwitchGapTest {
 
         assertEquals(Set.of("AUSDT", "BUSDT", "DUSDT"), target.keySet());
     }
+
+    @Test
+    @DisplayName("持仓仍在篮子但本轮没有费率数据（不在候选里）→ 保留，不能因为'没数据'平仓")
+    void holdingWithoutFreshRateDataIsKept() {
+        Map<String, BigDecimal> target = service().decideTarget(
+                // BUSD 本轮掉出候选名单（费率历史断档 / 窗口内样本不足），但它还在篮子里
+                List.of(candidate("AUSDT", "0.20"), candidate("CUSDT", "0.15")),
+                Map.of("AUSDT", new BigDecimal("100"), "BUSD", new BigDecimal("50"),
+                        "CUSD", new BigDecimal("50")),
+                Set.of("AUSDT", "BUSDT", "CUSDT"),
+                Set.of("AUSDT", "BUSDT", "CUSDT"),
+                openedLongAgo("AUSDT", "BUSDT", "CUSDT"));
+
+        // 2026-11-08 实测：BTC 费率断档 → 10 天窗口只剩 9 个样本（门槛 10）→ 被移出候选 →
+        // 11,400 USDT 的仓被平掉、6 小时后原价买回，白付 44 USDT 手续费。这里钉死"保留"。
+        assertEquals(Set.of("AUSDT", "BUSDT", "CUSDT"), target.keySet());
+    }
+
+    @Test
+    @DisplayName("持仓仍无费率数据但已掉出篮子（不可交易）→ 仍不进目标（照旧强制平仓）")
+    void holdingWithoutDataAndNotTradableIsDropped() {
+        Map<String, BigDecimal> target = service().decideTarget(
+                List.of(candidate("AUSDT", "0.20"), candidate("CUSDT", "0.15")),
+                Map.of(), Set.of("AUSDT", "CUSDT"),
+                Set.of("AUSDT", "BUSDT", "CUSDT"),
+                openedLongAgo("AUSDT", "BUSDT", "CUSDT"));
+
+        assertEquals(Set.of("AUSDT", "CUSDT"), target.keySet());
+    }
 }

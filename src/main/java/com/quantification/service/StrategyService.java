@@ -44,6 +44,15 @@ public class StrategyService {
     /** 时间统一用东八区（与全项目一致）。 */
     private static final ZoneId ZONE = ZoneId.of("Asia/Shanghai");
 
+    /**
+     * "本轮没有费率数据"的持仓在比较/换仓时用的净年化占位值（-100%）。
+     *
+     * <p>含义：没有新鲜数据时不表态，但排序上把它当成最差的那个——如果以后真的要换仓，
+     * 优先换掉它。它<b>只</b>参与排序，不会因为它低就被直接平仓（见 {@link #decideTarget} 的
+     * "无费率数据持仓"那段）。
+     */
+    private static final BigDecimal NO_DATA_NET = new BigDecimal("-1");
+
     public StrategyService(WatchCoinMapper watchCoinMapper,
                            FundingAnalysisService analysisService,
                            @Value("${strategy.entry-net:0.05}") BigDecimal entryNet,
@@ -106,7 +115,28 @@ public class StrategyService {
                 selected.add(candidate);
             }
         }
-        int keptCount = selected.size();
+        // 第一遍补：持仓仍在篮子里、但本轮不在候选列表里的币（费率数据断档 / 窗口内样本不足），
+        // 不能因为"没有新鲜数据"就把仓位平掉——平一次仓是 0.31% 的硬成本，而数据缺失是暂时的。
+        // 实测教训（2026-11-08）：BTC 的费率历史断档后，10 天窗口里只剩 9 个样本（门槛 10），
+        // 被判"数据不足"移出候选 → 系统把 11,400 USDT 的 BTC 仓平掉，6 小时后又原价买回，
+        // 白付 44 USDT 手续费（见 docs/strategy.md 第 3 节"数据缺失不平仓"）。
+        // 真掉出篮子（不可交易）的不管——那一条照旧强制平仓。
+        int keptWithoutData = 0;
+        for (String symbol : held) {
+            if (selected.size() >= maxHoldings) {
+                break;
+            }
+            if (tradable != null && !tradable.contains(symbol)) {
+                continue;   // 真掉出篮子 → 不进目标名单，由调用方平仓
+            }
+            boolean alreadyKept = selected.stream().anyMatch(c -> c.symbol().equals(symbol));
+            if (alreadyKept) {
+                continue;
+            }
+            selected.add(new FundingAnalysisService.Candidate(symbol, 0, 0, NO_DATA_NET, NO_DATA_NET));
+            keptWithoutData++;
+        }
+        int addedNew = 0;
         int skippedBelowEntry = 0;
         int skippedByRecovery = 0;
         int blockedByGap = 0;
@@ -128,6 +158,7 @@ public class StrategyService {
             }
             if (selected.size() < maxHoldings) {
                 selected.add(candidate);        // 有空位：直接补，不用等到"好很多"
+                addedNew++;
                 continue;
             }
             // 满仓才谈得上"换"。换的对象只能是"持有已满最短持有期"的持仓——
@@ -153,6 +184,7 @@ public class StrategyService {
                     percent(worst.netAnnualized()), percent(gap), percent(switchGap));
             selected.remove(worst);
             selected.add(candidate);
+            addedNew++;
         }
 
         if (selected.isEmpty()) {
@@ -160,11 +192,11 @@ public class StrategyService {
                     skippedNotTradable, skippedBelowEntry, skippedByRecovery);
             return Map.of();
         }
-        log.info("目标仓位：从 {} 个可交易候选中选出 {} 个（保留持仓 {} 个、新增 {} 个；"
+        log.info("目标仓位：从 {} 个可交易候选中选出 {} 个（保留持仓 {} 个、其中 {} 个无费率数据；新增 {} 个；"
                         + "{} 个不可交易、{} 个未过建仓门槛、{} 个未过恢复轮数过滤、"
                         + "{} 次换仓被滞回拦下、{} 次被最短持有期拦下）",
                 tradable == null ? candidates.size() : tradable.size(), selected.size(),
-                keptCount, selected.size() - keptCount,
+                selected.size() - addedNew, keptWithoutData, addedNew,
                 skippedNotTradable, skippedBelowEntry, skippedByRecovery, blockedByGap, blockedByHolding);
 
         Map<String, BigDecimal> target = new LinkedHashMap<>();

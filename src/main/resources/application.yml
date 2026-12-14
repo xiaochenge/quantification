@@ -66,6 +66,8 @@ collector:
   current-interval-ms: 600000        # 实时资金费率：每 10 分钟
   history-initial-delay-ms: 8000     # 启动 8 秒后开始第一次
   history-interval-ms: 3600000       # 历史资金费率回补：每 1 小时（原来 6 小时；结算点滞后太久会让资金费迟迟不入账）
+  history-recheck-days: 12           # 每轮重扫最近 N 天（缺口自愈，INSERT IGNORE 幂等）。必须 ≥ strategy.lookback-days（10），
+                                     # 否则策略窗口仍会看到洞；2026-11-08 实测洞存在时 BTC 只有 9 个样本 → 被误平仓
   fee-rate-initial-delay-ms: 15000   # 启动 15 秒后采一次费率（等篮子同步完）
   fee-rate-interval-ms: 86400000     # 手续费率（账户真实值）：每天一次
 

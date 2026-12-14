@@ -251,7 +251,7 @@ public class MockExchangeGateway implements ExchangeGateway {
             coins.add(new AssetCoin(COIN, plain(cash), plain(cash), plain(cash)));
 
             for (Holding h : holdings.values()) {
-                BigDecimal price = priceOf(prices, h.futuresSymbol);
+                BigDecimal price = valuationPrice(prices.get(h.futuresSymbol), h);
                 BigDecimal spot = h.spotQty.multiply(price);
                 BigDecimal pnl = h.unrealisedPnl(price);
                 BigDecimal notional = h.perpQty.multiply(price);
@@ -779,7 +779,7 @@ public class MockExchangeGateway implements ExchangeGateway {
     private BigDecimal collateralValue(Map<String, BigDecimal> prices) {
         BigDecimal collateral = cash;
         for (Holding h : holdings.values()) {
-            BigDecimal price = priceOf(prices, h.futuresSymbol);
+            BigDecimal price = valuationPrice(prices.get(h.futuresSymbol), h);
             collateral = collateral
                     .add(h.spotQty.multiply(price).multiply(discountRate(h.baseCoin)))
                     .add(h.unrealisedPnl(price));
@@ -894,6 +894,30 @@ public class MockExchangeGateway implements ExchangeGateway {
     /** @return 快照里的最新价；没有该交易对时返回 0（与历史行为一致） */
     private static BigDecimal priceOf(Map<String, BigDecimal> prices, String symbol) {
         return prices.getOrDefault(symbol, BigDecimal.ZERO);
+    }
+
+    /**
+     * 估值用价格：优先市场最新价；拿不到时退回开仓均价，<b>绝不按 0 估值</b>。
+     *
+     * <p>为什么必须退回：行情冷启动（启动瞬间 ticker 缓存还是空的）或接口抖动时，
+     * 按 0 估值会把现货市值整块抹掉。2026-11-02 实测：重启后启动对账权益显示 18,591
+     * （真实 29,986，现货 1 种被按 0 计价），净值曲线被污染约 2.5 天；如果回撤峰值
+     * 跨重启持久化，还会直接触发一次假熔断。退回开仓均价只是近似，但方向安全。
+     */
+    private static BigDecimal valuationPrice(BigDecimal marketPrice, Holding h) {
+        BigDecimal avg = h.spotQty.signum() > 0 ? h.spotAvgPrice : h.perpAvgPrice;
+        return fallbackValuationPrice(marketPrice, avg);
+    }
+
+    /** @return 市场价有效则用市场价，否则用开仓均价兜底；两者都没有才返回 0（纯函数，便于单测） */
+    static BigDecimal fallbackValuationPrice(BigDecimal marketPrice, BigDecimal avgPrice) {
+        if (marketPrice != null && marketPrice.signum() > 0) {
+            return marketPrice;
+        }
+        if (avgPrice != null && avgPrice.signum() > 0) {
+            return avgPrice;
+        }
+        return BigDecimal.ZERO;
     }
 
     /**
