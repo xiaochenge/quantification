@@ -4,7 +4,7 @@
 > 策略与执行的具体口径见 [`strategy.md`](strategy.md)；表结构见 [`database-tables.md`](database-tables.md)；
 > 运行部署见 [`operations.md`](operations.md)；待办见 [`roadmap.md`](roadmap.md)。
 >
-> 最后核对：2026-11-29（对应代码 HEAD `f4ca3a0`）
+> 最后核对：2026-12-17（A股模块与测试/迁移计数；其余沿用 2026-11-29，对应旧 HEAD `f4ca3a0`）
 
 ---
 
@@ -36,7 +36,7 @@
 | # | 模块 | 状态 | 说明 |
 | --- | --- | --- | --- |
 | 1 | exchange-gateway 交易所接入 | ✅ | 自建轻量客户端（公共 + 私有、签名、网络重试）+ `ExchangeGateway` 隔离层 |
-| 2 | data-model 数据模型 | ✅ | Flyway `V1`~`V9`，18 张业务表 |
+| 2 | data-model 数据模型 | ✅ | Flyway `V1`~`V14`，25 张业务表 |
 | 3 | funding-analysis 费率分析 | ✅ | 10 天窗口净年化 + 恢复轮数过滤 + 篮子过滤 |
 | 4 | strategy 策略与调仓 | ✅ | 建仓门槛 + 换仓滞回 + 最短持有期 + 成交额加权 + 单币上限 |
 | 5 | execution 交易执行 | ✅ | 盘口定量 + FOK 两腿 + 成交反查 + 补单/回退 |
@@ -122,11 +122,11 @@ Bitget ⇄ bitget(自建客户端) ⇄ exchange(网关) → strategy / risk → 
 | 框架 | **Spring Boot 4.1.1**（web / flyway / mail / test） |
 | 持久层 | **MyBatis 4.1.0**，注解 SQL，`map-underscore-to-camel-case` |
 | 数据库 | **MySQL 8.4.11**，库 `quantification_test` / `quantification_prod` |
-| 结构迁移 | **Flyway 12.4.0**（`V1`~`V9`） |
+| 结构迁移 | **Flyway 12.4.0**（`V1`~`V14`） |
 | JSON | Jackson 3（`tools.jackson`，注解仍是 `com.fasterxml.jackson.annotation`） |
 | 前端 | Vue 3 + Element Plus + ECharts，**CDN 引入、免构建**（无 node 依赖），静态托管 |
 | 交易所接入 | **自建轻量客户端**（不引官方 SDK：未发布到 Maven，且是 Java 8 老依赖，JDK 24 编不过） |
-| 测试 | JUnit 5，当前 **47 个单测** / 7 个测试类 |
+| 测试 | JUnit 5，当前 **123 个单测** / 16 个测试类 |
 | 主机监控 | JDK `OperatingSystemMXBean`（CPU/内存）+ `File` 容量（磁盘）+ `sysctl vm.swapusage`（macOS 交换区） |
 
 ## 8. 部署形态
@@ -149,10 +149,11 @@ Bitget ⇄ bitget(自建客户端) ⇄ exchange(网关) → strategy / risk → 
 **只做两件事**：
 
 1. 用**财务数据**判断某只 A 股能否进入投资池（财务准入 + 股息率 ≥ 5%）；
-2. **每天定时**拉取股价与财务数据，把池子的**入池 / 出池**变化推送到邮件，本人在管理后台点「已接收」后才停止推送。
+2. **每天定时**拉取股价与财务数据，把池子的**入池 / 出池**变化推送到邮件；点「已接收」只暂停 N 天（默认 7），
+   真正不再推要靠「持仓」入口（持仓期间静默，移出后重新推）。
 
 **明确不做**：下单（手机手工操作）、仓位与资金分配、公司质地判断（由另一个独立 agent 负责）、
-行业分组阈值、除股息率外的估值判断。
+除 C3 按行业分档之外的行业排序/配额、除股息率外的估值判断。
 
 > **输出语义是「财务准入通过 / 不通过 + 原因」，不是「可以买」**——本模块只负责"排除"，
 > 另一个 agent 负责"确认"。
@@ -161,8 +162,8 @@ Bitget ⇄ bitget(自建客户端) ⇄ exchange(网关) → strategy / risk → 
 
 - 入池 = 财务准入通过 **且** 股息率（DPS ÷ 11:30 收盘价）≥ **5%**；池子随股价每天进出。
 - 每交易日 **12:00** 计算并推送（中午看、下午可操作）。
-- 推送状态机：任一状态（入池/出池）**未确认就每天推**；确认只对"当前这一次状态"有效，
-  状态一变重新每天推，**不存在永久静默**。
+- 推送状态机：任一状态（入池/出池）**未确认就每天推**；「已接收」= 暂停 N 天（可手填，默认 7；0=次日再推），
+  确认只对"当前这一次状态"有效，状态一变重新每天推；**「持仓」是唯一永久静默入口**，移出持仓后事件重置为未确认。
 - 出池必须区分原因：**价格因素**（涨了不划算了）／**分红变化**（下调，最严重）／
   **财务因素**（公司变坏了，红灯）。
 - 财务准入规则（分红/现金流/负债/趋势四组）以**凌霄泵业 002884** 标定，见设计文档第 4、5 章。
@@ -172,20 +173,21 @@ Bitget ⇄ bitget(自建客户端) ⇄ exchange(网关) → strategy / risk → 
 - 新包 `com.quantification.astock`，独立 HTTP 客户端，**不注入** `ExchangeGateway` / `RiskService`。
 - 独立调度任务；异常只记日志 + 自己的邮件主题（前缀 `[A股]`），**绝不调用 `riskService.halt()`**。
 - 第三方数据源不可用时**只降级为跳过**，不影响主程序与交易链路。
-- 表：`astock_dividend`、`astock_financial`、`astock_quote`、`astock_pool_event`、`astock_push_log`
-  （随 `V10` 建，见 [`database-tables.md`](database-tables.md) 第 9 节）。
-- **本模块首个写操作**：后台「已接收」确认（`POST /api/admin/astock/ack`）。
-- 运维接口：`POST /api/admin/astock/run[?force=true]`（手工跑一轮 / 当天补数据不重发信）、
+- 表：`astock_dividend`、`astock_financial`、`astock_quote`、`astock_pool_event`、`astock_push_log`、
+  `astock_industry`（V12 行业映射）、`astock_holding`（V13 持仓），共 7 张（`V10`~`V14`；见
+  [`database-tables.md`](database-tables.md) 第 9 节）。
+- **本模块首个写操作**：后台「已接收」暂停天数（`POST /api/admin/astock/ack`）与持仓增删（`POST/DELETE /api/admin/astock/holding`）。
+- 运维接口：`POST /api/admin/astock/run[?force=true&mail=true]`（手工跑一轮 / 当天补数据不重发信 / 强制重发）、
   `GET /api/admin/astock/admission?code=`（**为什么没进池**：A~E 每条规则明细）。
-- 后台已按业务拆成三个菜单组：**资金费率套利** / **A股投资池**（投资池与确认、全市场扫描、推送记录）/ **系统**（两模块共用）。
-- 部署：代码在 Windows 改、Mac mini 运行（launchd）。流程见 [`operations.md`](operations.md) 第 8 节。
+- 后台已按业务拆成三个菜单组：**资金费率套利** / **A股投资池**（投资池与确认〔待处理 / 当前在池 / 持仓 / 全部事件〕、全市场扫描、推送记录）/ **系统**（两模块共用）。
+- 部署：开发机（当前为 macOS）改码 → mac-mini 拉取/打包/重启。流程见 [`operations.md`](operations.md) 第 8 节。
 
 包结构（`src/main/java/com/quantification/astock/`）：
 
 | 子包 | 内容 |
 | --- | --- |
 | `client` | `AstockEastMoneyClient`：东财 6 个接口 + 节流 + 重试 + 入口降级 + gzip + 交易日判定 |
-| `entity` / `mapper` | 5 张表对应的实体与 MyBatis Mapper |
+| `entity` / `mapper` | 7 张表对应的实体与 MyBatis Mapper |
 | `rule` | `AstockRuleEngine`（A~E 规则）、`AstockDividendMath`（DPS 口径）、`AstockAdmission` |
 | `service` | 分红/行情/财务采集与落库、`AstockPoolService`（状态机）、`AstockPushService`（邮件）、`AstockMailSender`、`AstockAdmissionService`（诊断） |
 | `job` | `AstockDailyJob`：每交易日 12:00 的完整流水线（跑在专用单线程里） |
@@ -198,12 +200,12 @@ Bitget ⇄ bitget(自建客户端) ⇄ exchange(网关) → strategy / risk → 
 | **质押比例（E4）、立案/公开谴责（E5）没有免费数据源** | 规则引擎标「未核验」，不阻断结论；邮件里由人工核验 | 接公告类数据源后再补 |
 | 特别分红/一次性分红**未剔除**（设计 10.1 第 2 条） | 极端情况下 DPS 被单年特别分红抬高；靠 A3（分红率≤95%）、A6（3 年波动≤30pct）兜底 | 需要更细的分红明细口径 |
 | 银行/公用事业**不特判**（设计 10.2） | 银行可能被 B1（OCF/净利）误杀 | 实测分布后再定 |
-| 每日请求数：稳态 <200 次；**季报季会突发**（候选股补拉财务） | 东财限流风险 | 已有单轮上限 `astock.max-financial-fetch-per-run` 与 2 秒节流（2026-12-11 由 300ms 放慢） |
+| 每日请求数：稳态约 350 次（行情 53 + 分红约 70 + 观察池探测约 230）；**季报季会突发**（候选股补拉财务） | 东财限流风险 | 已有单轮上限 `astock.max-financial-fetch-per-run` 与 2 秒节流（2026-12-11 由 300ms 放慢）；实测稳态 15~29 分钟 |
 | 除权期用"工作日 ≤3"近似交易日 | 节假日会多冻结一两天（偏保守，不会误报） | 需要精确时接入交易日历 |
 | 没有池子变化的交易日**不发邮件** | 少收噪声邮件（设计 6.3 说"每交易日发一封"，这里刻意收敛） | 想每天收一封就把 `AstockDailyJob` 的跳过分支去掉 |
 | **首轮冷启动约 85 分钟**（2026-12-01 实测：分红 2.5 + 行情 4.5 + 财务 78） | 只影响第一次跑/清缓存后 | 用分红规则预筛后再补财务，可压到几分钟 |
 | 当前 launchd 服务跑 **`local` profile → `quantification_test` 库** | 数据在测试库，不是生产库 | 切 `prod` 改 plist，不改代码 |
-| 首日只入池 1 只（600007 中国国贸 5.01%） | 可能规则偏严（银行 A3、公用事业负债率） | 跑几周看分布再复核阈值 |
+| 首日只入池 1 只（600007 中国国贸 5.01%，2026-12-01 实测） | 当时规则偏严（银行 A3 40% 下限、公用事业负债率）；A3 下限已于 2026-12-11 删除，池子规模继续观察 | B1 银行口径仍待验证；2026-12-17 在池 3 只 |
 
 ### 9.5 隔离红线（与交易系统同级）
 

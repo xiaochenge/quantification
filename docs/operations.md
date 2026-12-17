@@ -3,14 +3,14 @@
 > **这份文档回答"怎么跑起来、怎么盯、坏了怎么查"。**
 > 项目背景见 [`project.md`](project.md)；策略口径见 [`strategy.md`](strategy.md)。
 >
-> 最后核对：2026-11-29
+> 最后核对：2026-12-17
 
 ---
 
 ## 1. 打包与启动
 
 ```bash
-./mvnw clean test                  # 提交前必须通过（当前 47 个单测）
+./mvnw clean test                  # 提交前必须通过（当前 123 个单测）
 ./mvnw -DskipTests package         # 产出 target/quantification-1.0-SNAPSHOT.jar
 ```
 
@@ -229,20 +229,20 @@ tail -f logs/app.out.log      # 仍然照旧看实时日志
 
 邮件服务商换掉只需改 `host` / `port` / `username`；`port=465` 走 SSL，`587` 自动 STARTTLS。
 
-## 8. 部署与发布（Windows 改码 → Mac 运行）
+## 8. 部署与发布（开发机 → Mac mini 运行）
 
-> 跨会话交接用：**代码在 Windows 上改，运行的是 Mac mini**。
-> 口令**不入库**（仓库公开），由 owner 提供；其余步骤可原样复制。
-> 2026-12-01 A股一期就是按这套流程上线的。
+> 2026-12-17 起开发机是 macOS（DSH 工作区）；运行机仍是 Mac mini。
+> 当前流程：本地改码 → rsync 到 mac-mini 临时目录跑测试 → git push → mac-mini 拉取 → 打包 → kickstart → 验证。
+> 2026-12-01 A股一期、2026-12-14 交易侧修复都按"测试在运行机、部署可前滚"这套纪律发布。
 >
 > ⚠️ 本节含**内网地址**（Tailscale IP / 主机名），只在本仓库内使用，不要转发到公开渠道；
-> **SSH 口令永不写进仓库**，只放在临时 askpass 文件里，用完即删。
+> **SSH 口令永不写进仓库**。开发机已配免密（`~/.ssh/id_ed25519`）。
 
 ### 8.1 拓扑与前提
 
 | 角色 | 是什么 | 关键路径 |
 | --- | --- | --- |
-| 开发机 | Windows + DSH 工作区 | 仓库 `D:\projects\quantification` |
+| 开发机 | macOS arm64 + DSH；只有 JDK 21（不能编译） | 仓库 `/Users/a1/Documents/Codex/Projects/quantification` |
 | 运行机 | Mac mini（arm64，JDK 24.0.2，Maven 3.9.16） | 仓库 `~/IdeaProjects/quantification` |
 | 组网 | Tailscale（同一 tailnet） | `100.69.19.17` / `mac-mini.tailf1eb88.ts.net` |
 
@@ -250,69 +250,49 @@ tail -f logs/app.out.log      # 仍然照旧看实时日志
 - ⚠️ **当前 `com.quantification.app` 跑的是 `local` profile → `quantification_test` 库**
   （启动日志里的 Flyway schema 名可以确认）。要跑生产库得改 plist 的
   `--spring.profiles.active=prod`，**不要改代码**。
+- 开发机 JDK 21，仓库要求 JDK 24：**编译/测试只在 mac-mini 上做**。
+- 环境密钥在 `~/.quantification/application-local.yml`（600）；**只看键名、不打印值、不进仓库**。
 
-### 8.2 连接（Windows → Mac）
-
-Windows 的 ssh 不能从管道读密码，必须用 `SSH_ASKPASS`；多行脚本必须 base64，否则引号/中文会被打散。
-
-```powershell
-$m='100.69.19.17'                     # 或 mac-mini.tailf1eb88.ts.net
-$ap="$env:TEMP\_askpass.ps1"; $bat="$env:TEMP\_askpass.bat"
-Set-Content $ap 'Write-Output "<口令>"' -Encoding ASCII
-Set-Content $bat "@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -File `"$ap`"" -Encoding ASCII
-$env:SSH_ASKPASS=$bat; $env:SSH_ASKPASS_REQUIRE='force'; $env:DISPLAY='localhost:0'
-
-# 单行
-& ssh.exe -o PreferredAuthentications=password -o PubkeyAuthentication=no `
-  -o KbdInteractiveAuthentication=no -o StrictHostKeyChecking=no -o NumberOfPasswordPrompts=1 `
-  "chenwu@$m" "cd ~/IdeaProjects/quantification && git log --oneline -3"
-
-# 多行：base64 之后交给远端 bash
-$s=@'
-cd /Users/chenwu/IdeaProjects/quantification || exit 1
-git status --short
-'@
-$b=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($s))
-& ssh.exe ... "chenwu@$m" "echo $b | base64 -d | bash"
-
-Remove-Item $ap,$bat -Force   # 用完立刻删
-```
-
-三个必须记住的坑：
-
-1. `-ExecutionPolicy Bypass` 不能省（默认策略禁止跑 `.ps1`）。
-2. 多行脚本里调用 `./mvnw` **一定加 `< /dev/null`**：bash 从管道读脚本，maven 会把后面的行吃掉（踩过）。
-3. 口令只写进临时 askpass 文件，**绝不写进仓库/文档**；文件用完即删。
-
-### 8.3 代码怎么到 Mac（bundle + scp）
-
-Windows 上 git 走 ssh 被 DSH 沙箱挡住（`couldn't create signal pipe, Win32 error 5`），**推不了 GitHub**。
-所以走 `git bundle` → `scp` → Mac `fetch` → Mac `push`（Mac 有 GitHub 的 key）。
-
-```powershell
-# 1) Windows：只打包"Mac 当前 HEAD 之后"的提交（基线用第 2 步查到的 HEAD）
-cd D:\projects\quantification
-git bundle create D:\projects\.tmp\deploy.bundle <MAC当前HEAD>..feature/astock-monitor
-& scp.exe -o PreferredAuthentications=password -o PubkeyAuthentication=no `
-  -o StrictHostKeyChecking=no "D:\projects\.tmp\deploy.bundle" "chenwu@100.69.19.17:/tmp/"
-```
+### 8.2 连接与测试（开发机 → mac-mini）
 
 ```bash
-# 2) Mac：fetch → 快进 → 打包 → 重启 → 验证 → 推送
-cd ~/IdeaProjects/quantification || exit 1
-git fetch /tmp/deploy.bundle feature/astock-monitor
-git merge --ff-only FETCH_HEAD
-./mvnw -B package < /dev/null > /tmp/build.log 2>&1; echo "build_exit=$?"
-grep -E "BUILD SUCCESS|BUILD FAILURE|Tests run:" /tmp/build.log | tail -3
-launchctl kickstart -k gui/$(id -u)/com.quantification.app
-sleep 20
-curl -s -o /dev/null -w "HTTP=%{http_code}\n" http://127.0.0.1:8080/
-git push origin feature/astock-monitor
+# 验证连接与 JDK
+ssh -o BatchMode=yes chenwu@100.69.19.17 "hostname; java -version 2>&1 | head -1"
+# 期望：chenwudeMac-mini.local / openjdk version "24.0.2"
+
+# 编译/测试：rsync 到临时目录，不污染生产仓库
+rsync -a --delete --exclude '.git' --exclude 'target' ./ chenwu@100.69.19.17:/tmp/quant-p1/
+ssh chenwu@100.69.19.17 "cd /tmp/quant-p1 && ./mvnw -B -o clean test"
+# 期望：Tests run: 123, Failures: 0, Errors: 0, BUILD SUCCESS（2026-12-17）
 ```
 
-> - `git bundle` 必须带基线（`A..B`），否则包大得离谱；基线必须是 Mac 已有的提交。
-> - Mac 工作区有未提交改动时**先停下问 owner**，不要 `git checkout .` 覆盖。
+- 数据库 MySQL 只监听运行机 `127.0.0.1:3306`；mac-mini 上没有 mysql 客户端，查数据走 API 或后台。
+- 多行远端脚本里调用 `./mvnw` **一定加 `< /dev/null`**：bash 从管道读脚本，maven 会把后面的行吃掉（踩过）。
+
+### 8.3 发布：本地推送 + mac-mini 拉取打包重启
+
+```bash
+# 开发机：提交后推送
+cd /Users/a1/Documents/Codex/Projects/quantification
+git push origin feature/astock-monitor
+
+# 开发机执行：mac-mini 拉取、打包、重启、验证
+ssh chenwu@100.69.19.17 'bash -s' <<'REMOTE'
+set -e
+cd ~/IdeaProjects/quantification
+git fetch origin --prune && git merge --ff-only origin/feature/astock-monitor
+./mvnw -B package < /dev/null > /tmp/build.log 2>&1; echo "build_exit=$?"
+grep -E "BUILD SUCCESS|BUILD FAILURE|Tests run:" /tmp/build.log | tail -2
+launchctl kickstart -k gui/$(id -u)/com.quantification.app
+sleep 25
+curl -s -o /dev/null -w "首页 %{http_code}\n" http://127.0.0.1:8080/
+REMOTE
+```
+
+> - 运行机工作区有未提交改动时**先停下问 owner**，不要 `git checkout .` 覆盖。
 > - 分支：当前开发分支是 `feature/astock-monitor`。
+> - 回退旧 jar 会因 Flyway 校验/缺迁移失败，回滚只能前滚（见 8.5）。
+> - 历史流程（开发机曾是 Windows，因无法直连 GitHub 而走 `SSH_ASKPASS` + `git bundle` + `scp`）已停用；需要时查 git 历史。
 
 ### 8.4 发布后验证（5 分钟）
 
@@ -324,12 +304,12 @@ git push origin feature/astock-monitor
 | 交易侧接口 | `/api/admin/overview`、`/positions`、`/pnl`、`/params`、`/host`、`/simulation/status`、`/funding-yield` | 全 200 |
 | A股接口 | `/api/admin/astock/scan`、`/events`、`/pool`、`/unconfirmed`、`/push-log` | 全 200 |
 | A股数据 | `/api/admin/astock/scan` 的 `total` | ≈5200（东财全市场） |
-| 手工跑一轮 | `curl -X POST "localhost:8080/api/admin/astock/run?force=true"` | `accepted:true`，日志出现 `A股任务完成` |
+| 手工跑一轮 | `curl -X POST "localhost:8080/api/admin/astock/run?force=true&mail=false"`（日常排查用 `mail=false`；`mail=true` 强制重发） | `accepted:true`，日志出现 `A股任务完成` |
 | 单只诊断 | `curl "localhost:8080/api/admin/astock/admission?code=600036"` | 返回每条规则 PASS/FAIL/UNCHECKED |
 
 ### 8.5 回滚：只能前滚
 
-`V10` 一旦 apply，**回退到旧 jar 会启动失败**（Flyway 会校验"数据库里有、代码里没有"的迁移）。
+`V10`~`V14` 一旦 apply，**回退到旧 jar 会启动失败**（Flyway 会校验"数据库里有、代码里没有"的迁移）。
 所以问题只能靠"再发一版"解决。应急手段：`astock.enabled=false` 关掉 A股任务，或
 `astock.dry-run=true` 只算不发信 —— 都不需要回滚。
 

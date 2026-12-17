@@ -3,7 +3,7 @@
 > **新会话先读这一份，再按 [docs/README.md](docs/README.md) 的索引深入。**
 > 本文只放"必须记住的东西"和"去哪找细节"，不再重复架构与策略细节。
 >
-> 最后核对：2026-12-01（A股一期已部署到 Mac mini；开发分支 `feature/astock-monitor`）
+> 最后核对：2026-12-17（A股一期已部署到 Mac mini；开发分支 `feature/astock-monitor`）
 
 ## 0. 三十秒速览
 
@@ -15,7 +15,7 @@
 | 现在在跑什么 | **自建 mock**（`simulation.enabled=true`），初始 3 万 USDT，launchd 托管，计划跑 ≥3 个月 |
 | 用什么模式 | 只用 `MOCK`。**官方模拟盘（DEMO）已弃用**，实盘未启用 |
 | A股模块（模块 11） | **一期已上线**（2026-12-01，Mac mini + launchd），跑在 `local` profile（**`quantification_test` 库**）；首日入池 1 只（600007 中国国贸 5.01%）。设计/落地见 `astock-design.md` 第 13 章，**部署流程见 `operations.md` 第 8 节** |
-| 下一步做什么 | ① 只调权重不换腿的再平衡 ② 模块 8 完整核算 ③ maker 改造 ④ 实盘落库前置 ⑤ A股一期已上线（见 roadmap 第 6 节待办：预筛提速、诊断进 UI、池子规模复核） |
+| 下一步做什么 | ① 只调权重不换腿的再平衡 ② 模块 8 完整核算 ③ maker 改造 ④ 实盘落库前置 ⑤ A股一期已上线（见 roadmap 第 6 节待办：预筛提速、E4/E5 数据源；龙头档/事件「下次提醒」列已讨论、暂不做） |
 
 ## 1. 文档索引（按需深入）
 
@@ -23,10 +23,10 @@
 | --- | --- |
 | [docs/project.md](docs/project.md) | 业务目标、边界、架构分层、技术栈、模块进度、**A股投资池**、术语 |
 | [docs/strategy.md](docs/strategy.md) | 选币口径、三段决策纪律、执行路径、**订单纪律**、风控、对账、盈亏口径、已知限制 |
-| [docs/database-tables.md](docs/database-tables.md) | 23 张表的作用 / 读写方 / 关键字段 / 数据流 |
-| [docs/operations.md](docs/operations.md) | 打包启动、launchd、后台、日常巡检、排错清单、**第 8 节：Windows→Mac 远程部署（bundle+ssh）** |
+| [docs/database-tables.md](docs/database-tables.md) | 25 张表的作用 / 读写方 / 关键字段 / 数据流 |
+| [docs/operations.md](docs/operations.md) | 打包启动、launchd、后台、日常巡检、排错清单、**第 8 节：开发机→Mac mini 部署（测试 rsync 到临时目录 + git push + 运行机拉取重启）** |
 | [docs/roadmap.md](docs/roadmap.md) | 待办优先级、maker 改造 4 阶段、验收标准、明确不做的事 |
-| [docs/astock-design.md](docs/astock-design.md) | **A股投资池模块设计（v0.2，一期已实现）**：定位、入池规则、推送状态机、表结构、数据源、**第 13 章落地差异** |
+| [docs/astock-design.md](docs/astock-design.md) | **A股投资池模块设计（v0.4，一期已实现）**：定位、入池规则、推送状态机、表结构、数据源、**第 13 章落地差异** |
 | [docs/api-endpoints.md](docs/api-endpoints.md) | Bitget UTA 接口速查 |
 | [docs/README.md](docs/README.md) | 文档地图与维护规则 |
 
@@ -142,8 +142,8 @@ com.quantification
 
 ### 6.1 环境注意（重要）
 
-- 项目要求 **JDK 24**；开发用的 Windows 机器上只有 **JDK 21**，且构建校验需要 `bash`。
-  → **Windows 上可以写代码，但编译与测试必须在 Mac 上跑。**
+- 项目要求 **JDK 24**；开发机（macOS arm64）只有 **JDK 21**。
+  → **开发机上可以写代码，但编译与测试必须在 mac-mini（JDK 24）上跑**；流程见 `docs/operations.md` 第 8 节。
 - 后台静态页已配 `no-store`，改前端不会吃旧缓存。
 
 ## 7. 遇到问题去哪查

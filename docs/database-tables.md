@@ -3,11 +3,12 @@
 > 本仓库**每张数据库表的作用说明书**，给人和 AI 一起查。
 > **规则：每次改表结构（新建表、加/删/改字段、改唯一键、改注释），都必须同步更新本文档。**
 >
-> 最后核对：2026-11-30（对应 Flyway `V10`，新增 A股 5 张表）
+> 最后核对：2026-12-17（对应 Flyway `V14`；A股模块共 7 张表）
 
 ## 0. 总览
 
-当前共 **23 张业务表**（另有 Flyway 自带的 `flyway_schema_history`，不算业务表）。
+当前共 **25 张业务表**（交易系统 18 张 + A股模块 7 张；另有 Flyway 自带的
+`flyway_schema_history`，不算业务表）。
 按性质分类：
 
 | 类别 | 表 | 一句话作用 |
@@ -44,6 +45,11 @@
 | `V7` | `mock_position` 加 `spot_avg_price` |
 | `V8` | `host_metric_snapshot` |
 | `V9` | `watch_coin` 加 `below_threshold_days`（退出滞回用） |
+| `V10` | A股 5 张表（分红 / 财务 / 行情 / 池子事件 / 推送记录） |
+| `V11` | `astock_dividend` 唯一键改为 `(stock_code, report_period, plan_notice_date)` |
+| `V12` | `astock_industry`（行业映射，C3 按行业分档的依据） |
+| `V13` | `astock_holding`（持仓；持仓期间不推送，是唯一永久静默入口） |
+| `V14` | `astock_pool_event` 加 `snooze_until`（「已接收」后暂停到哪一天） |
 
 **通用约定**（详见 `AGENTS.md` 第 5 节）：时间用 `DATETIME`（Asia/Shanghai，不用毫秒时间戳）；
 金额/数量用 `DECIMAL(38,18)`；`created_at` / `updated_at` 由数据库自动维护；每个字段都写 `COMMENT`。
@@ -313,25 +319,29 @@
 | `astock_quote` | `AstockQuoteService` | `AstockDailyJob` / 后台 |
 | `astock_pool_event` | `AstockPoolService` | `AstockDailyJob` / 后台 `/api/admin/astock/*` |
 | `astock_push_log` | `AstockPushService` | 后台 `/api/admin/astock/push-log` |
+| `astock_industry` | `AstockIndustryService`（每日同步） | `AstockDailyJob` / `AstockRuleEngine`（C3 分档） |
+| `astock_holding` | `AstockHoldingService` | `AstockDailyJob`（推送过滤）/ 后台 `/api/admin/astock/holdings` |
 
 ---
 
-## 9. A股投资池（模块 11，随 `V10` 建）
+## 9. A股投资池（模块 11，`V10`~`V14` 建）
 
 > 设计与口径见 [`astock-design.md`](astock-design.md)。表结构与交易系统零耦合：
 > 不进 `/api/admin/pnl`、不参与任何交易核算。命名统一 `astock_` 前缀。
 >
 > **口径约定**：金额单位「元」，`DECIMAL(38,18)`；所有比率字段存**百分数**（`31.86` = 31.86%）。
 
-### 9.1 五张表
+### 9.1 七张表
 
 | 表 | 作用 | 唯一键 |
 | --- | --- | --- |
-| `astock_dividend` | 分红记录（每股票每报告期一行）。`dps_cash` 是税前每股现金分红（公告"10派X元"→X/10，送转不计入）；`plan_status` 区分预案/实施；`ex_date` 用于除权期冻结 | `(stock_code, report_period, plan_notice_date)`（V11 起；此前是 `(stock_code, report_year, plan_type)`，会把同一报告期的多条方案合并成一条） |
+| `astock_dividend` | 分红记录（每股票每个报告期的一份方案一行）。`dps_cash` 是税前每股现金分红（公告"10派X元"→X/10，送转不计入）；`plan_status` 区分预案/实施；`ex_date` 用于除权期冻结 | `(stock_code, report_period, plan_notice_date)`（V11 起；此前是 `(stock_code, report_year, plan_type)`，会把同一报告期的多条方案合并成一条） |
 | `astock_financial` | 财务快照，**版本化**（`data_version`）：财报更正后追加新版本，旧版本留着复现"当时为什么判进/判出" | `(stock_code, report_period, data_version)` |
 | `astock_quote` | 每日行情与派生值。`price_time` 区分 11:30（推送用）与 15:00；`dividend_yield` = `dps_used / close`；`in_pool` 记录当日池子构成 | `(stock_code, trade_date, price_time)` |
-| `astock_pool_event` | 池子事件，**只追加**。当前状态 = 每只股票最新一条事件；`confirmed` = 后台点过「已接收」 | `(stock_code, event_time)` |
+| `astock_pool_event` | 池子事件，**只追加**。当前状态 = 每只股票最新一条事件；`confirmed` = 后台点过「已接收」；`snooze_until` = 暂停推送的到期日（V14），`NULL` 时按全局复推周期 | `(stock_code, event_time)` |
 | `astock_push_log` | 推送批次与送达追踪。`event_id = 0` 是批次标记行，是当日幂等的依据 | `(push_date, push_time, event_id)` |
+| `astock_industry` | 行业映射（V12）：`stock_code` → 东财行业名，每日由业绩报表接口批量同步；C3 资产负债率按行业分档的依据 | 主键 `stock_code` |
+| `astock_holding` | 持仓（V13）：真正持有的股票。持仓期间不进推送；移出后最新事件重置为未确认、下一轮重新推 | 主键 `stock_code` |
 
 ### 9.2 与设计草案（v0.2 第 8 章）的差异
 
@@ -341,6 +351,9 @@
 | `astock_dividend` 多出 `cash_share_ratio / eps / total_cash_dividend / bonus_share_10 / plan_notice_date / data_version` | A3/A4/A5 与"高送转充数"判断要用；方案更正需要版本 |
 | `astock_quote` 多出 `stock_name / list_date / is_st / total_market_cap / volume / amount` | ST（E1）与上市年数（E3）从行情里直接取，不另建股票主数据表 |
 | `reason_type` 增加取值 `QUALIFIED` | 设计只定义了出池三类原因；入池事件需要写明"凭什么进来的" |
+| 新增 `astock_industry` | C3 资产负债率按行业分档（V12），行业名来自东财 `PUBLISHNAME` |
+| 新增 `astock_holding` | 持仓是"用户状态"，与只追加的事件生命周期不同，独立成表（V13）；持仓是唯一永久静默入口 |
+| `astock_pool_event.snooze_until` | 「已接收」可手填暂停天数，到期日按事件记录（V14），与全局复推周期并存 |
 
-**注意**：这五张表**不参与**任何交易核算，也不进 `/api/admin/pnl`。
+**注意**：这七张表**不参与**任何交易核算，也不进 `/api/admin/pnl`。
 调度上跑在 `astock-worker-*` 独立单线程里，不占用交易调度线程池（隔离红线见 [`project.md`](project.md) 9.4）。
