@@ -271,12 +271,13 @@ class AstockDividendMathTest {
                 .stability(AstockDividendMath.plansByYear(rows), 2025, 5).orElseThrow();
 
         assertThat(stability.worstDropPct()).as("最差一年 0.50/0.53=94.34%").isGreaterThanOrEqualTo(new BigDecimal("80"));
-        assertThat(stability.spanPct()).as("极差 (0.55-0.50)/0.55=9.09%").isLessThanOrEqualTo(new BigDecimal("40"));
+        assertThat(stability.maxDrawdownPct()).as("最大回撤 (0.53-0.50)/0.53=5.66%")
+                .isEqualByComparingTo(new BigDecimal("5.66"));
         assertThat(stability.jumpSuspicious()).isFalse();
     }
 
     @Test
-    @DisplayName("稳定性：忽高忽低（1.0 → 2.0 → 1.0）因极差 50% 判不稳定")
+    @DisplayName("稳定性：忽高忽低（1.0 → 2.0 → 1.0）因最大回撤 50% 判不稳定")
     void volatileDpsIsUnstable() {
         List<AstockDividend> rows = List.of(
                 plan(2023, 12, "1.00", "实施分配"),
@@ -286,7 +287,45 @@ class AstockDividendMathTest {
         AstockDividendMath.Stability stability = AstockDividendMath
                 .stability(AstockDividendMath.plansByYear(rows), 2025, 3).orElseThrow();
 
-        assertThat(stability.spanPct()).as("(2.00-1.00)/2.00=50%").isGreaterThan(new BigDecimal("40"));
+        assertThat(stability.maxDrawdownPct()).as("从 2.00 回落到 1.00 = 50%")
+                .isGreaterThan(new BigDecimal("40"));
+    }
+
+    @Test
+    @DisplayName("稳定性：DPS 连续增长（0.5→0.6→0.8→0.9→1.1）不再因波动范围被误伤")
+    void steadyDpsGrowthIsStable() {
+        List<AstockDividend> rows = List.of(
+                plan(2021, 12, "0.50", "实施分配"),
+                plan(2022, 12, "0.60", "实施分配"),
+                plan(2023, 12, "0.80", "实施分配"),
+                plan(2024, 12, "0.90", "实施分配"),
+                plan(2025, 12, "1.10", "实施分配"));
+
+        AstockDividendMath.Stability stability = AstockDividendMath
+                .stability(AstockDividendMath.plansByYear(rows), 2025, 5).orElseThrow();
+
+        assertThat(stability.maxDrawdownPct()).as("逐年增长，最大回撤应为 0")
+                .isEqualByComparingTo(BigDecimal.ZERO);
+        assertThat(stability.worstDropPct()).as("单年最低也有 90.91%/80%+，不该触发单年回落")
+                .isGreaterThanOrEqualTo(new BigDecimal("80"));
+    }
+
+    @Test
+    @DisplayName("稳定性：连续缓慢下跌（每年 −20%，单年未破 80%）仍会因最大回撤 59% 被判不稳定")
+    void slowContinuousDeclineIsUnstable() {
+        List<AstockDividend> rows = List.of(
+                plan(2021, 12, "1.0000", "实施分配"),
+                plan(2022, 12, "0.8000", "实施分配"),
+                plan(2023, 12, "0.6400", "实施分配"),
+                plan(2024, 12, "0.5120", "实施分配"),
+                plan(2025, 12, "0.4096", "实施分配"));
+
+        AstockDividendMath.Stability stability = AstockDividendMath
+                .stability(AstockDividendMath.plansByYear(rows), 2025, 5).orElseThrow();
+
+        assertThat(stability.worstDropPct()).as("每年恰好 80%（不低于 80%）").isEqualByComparingTo(new BigDecimal("80.00"));
+        assertThat(stability.maxDrawdownPct()).as("1.0000 → 0.4096 最大回撤 59.04%")
+                .isGreaterThan(new BigDecimal("40"));
     }
 
     @Test

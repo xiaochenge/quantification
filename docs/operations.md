@@ -10,7 +10,7 @@
 ## 1. 打包与启动
 
 ```bash
-./mvnw clean test                  # 提交前必须通过（当前 123 个单测）
+./mvnw clean test                  # 提交前必须通过（当前 136 个单测）
 ./mvnw -DskipTests package         # 产出 target/quantification-1.0-SNAPSHOT.jar
 ```
 
@@ -263,7 +263,7 @@ ssh -o BatchMode=yes chenwu@100.69.19.17 "hostname; java -version 2>&1 | head -1
 # 编译/测试：rsync 到临时目录，不污染生产仓库
 rsync -a --delete --exclude '.git' --exclude 'target' ./ chenwu@100.69.19.17:/tmp/quant-p1/
 ssh chenwu@100.69.19.17 "cd /tmp/quant-p1 && ./mvnw -B -o clean test"
-# 期望：Tests run: 123, Failures: 0, Errors: 0, BUILD SUCCESS（2026-12-17）
+# 期望：Tests run: 136, Failures: 0, Errors: 0, BUILD SUCCESS（2026-12-17）
 ```
 
 - 数据库 MySQL 只监听运行机 `127.0.0.1:3306`；mac-mini 上没有 mysql 客户端，查数据走 API 或后台。

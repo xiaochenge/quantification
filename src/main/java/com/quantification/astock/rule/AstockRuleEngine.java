@@ -24,9 +24,10 @@ import org.springframework.stereotype.Component;
  *
  * <p><b>语义</b>：输出「通过 / 不通过 + 原因」，不是"可以买"。本模块只负责排除。
  *
- * <p><b>标定锚</b>：凌霄泵业 002884 —— 按这套规则 2023-2025 应稳定在池内，
- * 2026 三季报后因 D1（毛利率 3 年累计下滑 6.05pct &gt; 5）出池。
- * 这正是规则该做的事：好公司在变差时先被踢出去，等它恢复再重新进池。
+ * <p><b>标定锚</b>：凌霄泵业 002884 —— 按这套规则 2023-2025 应稳定在池内；
+ * 2026 三季报毛利率累计下滑 6.05pct，D1 阈值 2026-12-11 放宽到 8pct 后仍通过；
+ * 毛利率跌破 −8pct 时会被 D1 拦截。这正是规则该做的事：好公司在明显变差时先被踢出去，
+ * 等它恢复再重新进池。
  *
  * <p><b>单个指标缺失 → 标记 UNCHECKED、跳过校验，不拦截</b>（2026-12-11 起，按用户要求）。
  * 原因：银行没有应收账款/存货/商誉/有息负债/毛利率，把"不适用"当"不合格"会系统性误杀。
@@ -123,7 +124,10 @@ public class AstockRuleEngine {
                             "连续现金分红仅 " + streak + " 年（阈值 ≥" + requiredYears + "）"));
         }
 
-        // A2 分红稳定性：倒查 N 年，不许忽高忽低/突击分红，允许小幅回落（默认 20% 以内）。
+        // A2 分红稳定性：倒查 N 年。2026-12-17 起，旧的"窗口极差"换成"最大回撤"：
+        //   - 单年回落超过 20% 仍然直接失效（原有底线）；
+        //   - 从任一前期高点的最大跌幅超过阈值才失效；稳定增长的回撤为 0，不再被误伤；
+        //   - 单年暴涨 >200% 只提示，不拦截。
         AstockDividendMath.stability(plans, asOfYear - 1, requiredDpsYears)
                 .ifPresentOrElse(stability -> {
                     String sequence = dpsSequence(stability);
@@ -131,13 +135,15 @@ public class AstockRuleEngine {
                         outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.A2_DPS_CHANGE,
                                 "DPS 单年回落过大（最低降到上年的 " + stability.worstDropPct().toPlainString()
                                         + "%，阈值 ≥" + rules.dpsDropMinPct() + "%）：" + sequence));
-                    } else if (stability.spanPct().compareTo(BigDecimal.valueOf(rules.dpsSpanMaxPct())) > 0) {
+                    } else if (stability.maxDrawdownPct()
+                            .compareTo(BigDecimal.valueOf(rules.dpsDrawdownMaxPct())) > 0) {
                         outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.A2_DPS_CHANGE,
-                                "DPS 忽高忽低（" + stability.years() + " 年极差 " + stability.spanPct().toPlainString()
-                                        + "% > " + rules.dpsSpanMaxPct() + "%）：" + sequence));
+                                "DPS 最大回撤 " + stability.maxDrawdownPct().toPlainString()
+                                        + "% > " + rules.dpsDrawdownMaxPct() + "%：" + sequence));
                     } else {
                         outcomes.add(AstockRuleOutcome.pass(AstockRuleCode.A2_DPS_CHANGE,
-                                "近 " + stability.years() + " 年 DPS 稳定：" + sequence
+                                "近 " + stability.years() + " 年 DPS 稳定（最大回撤 "
+                                        + stability.maxDrawdownPct().toPlainString() + "%）：" + sequence
                                         + (stability.jumpSuspicious()
                                         ? "；单年涨幅超 " + rules.dpsJumpMaxPct() + "%，疑似突击分红（仅提示）" : "")));
                     }
@@ -198,7 +204,7 @@ public class AstockRuleEngine {
 
         // ---------------- C 负债与资产 ----------------
         addDebtToEbitda(outcomes, latestAnnual);
-        addNetCash(outcomes, latestAnnual);
+        addNetCash(outcomes, usable);
         addDebtRatio(outcomes, latestAnnual, industry);
 
         // ---------------- D 趋势 ----------------
@@ -450,17 +456,109 @@ public class AstockRuleEngine {
                         "有息负债/EBIT ≈ " + ratio.toPlainString() + " > " + rules.debtToEbitdaMax()));
     }
 
-    /** C2：货币资金 ≥ 有息负债（净现金）。 */
-    private void addNetCash(List<AstockRuleOutcome> outcomes, AstockFinancial annual) {
-        if (annual == null || annual.getCash() == null || annual.getInterestBearingDebt() == null) {
+    /**
+     * C2：净现金（货币资金 − 有息负债），2026-12-17 改为"最新一期 + 同比 + 最近 4 期平均"。
+     *
+     * <p><b>为什么不再固定用最近年报</b>：现金/负债是时点值。公司可能因为铺货、并购、
+     * 分红时点或季节性回款出现"某个季度暂时净负债"，拿 9 个月前的年报判断会误杀；
+     * 2026-12-17 的羚锐制药就是典型：2025 年报 −0.16 亿，2026Q3 已 +4.39 亿。
+     *
+     * <p><b>方案 A（用户确认）</b>：
+     * <ol>
+     *   <li>最新一期净现金 ≥ 0 → 通过；</li>
+     *   <li>最新一期为负、去年同期为正 → 失效（净现金由正转负，新恶化）；</li>
+     *   <li>最新一期与去年同期都为负 → 最近 4 期平均净现金 ≥ 0 则通过（季节性/铺货），
+     *       否则失效（结构性净负债）；</li>
+     *   <li>数据不足时退回最近年报；仍无法判断则 UNCHECKED（缺数据不拦）。</li>
+     * </ol>
+     *
+     * @param usable 该股票可用财务快照（报告期倒序，已按 asOf 过滤）
+     */
+    private void addNetCash(List<AstockRuleOutcome> outcomes, List<AstockFinancial> usable) {
+        List<AstockFinancial> withCash = usable.stream()
+                .filter(AstockRuleEngine::hasNetCashData)
+                .toList();
+        if (withCash.isEmpty()) {
             outcomes.add(AstockRuleOutcome.unchecked(AstockRuleCode.C2_NET_CASH, "货币资金或有息负债数据缺失，跳过校验"));
             return;
         }
-        outcomes.add(annual.getCash().compareTo(annual.getInterestBearingDebt()) >= 0
+
+        // withCash 已按报告期倒序：第一条就是最近一期有现金/负债数据的报告。
+        AstockFinancial latest = withCash.get(0);
+        BigDecimal latestNet = netCash(latest);
+        if (latestNet.signum() >= 0) {
+            outcomes.add(AstockRuleOutcome.pass(AstockRuleCode.C2_NET_CASH,
+                    "最近一期 " + latest.getReportPeriod() + " 净现金 " + yi(latestNet)
+                            + "（货币资金 " + yi(latest.getCash()) + " − 有息负债 "
+                            + yi(latest.getInterestBearingDebt()) + "）"));
+            return;
+        }
+
+        // 去年同期：报告期减一年。2026Q3 对 2025Q3，年报对上年年报。
+        LocalDate samePeriodLastYear = latest.getReportPeriod().minusYears(1);
+        AstockFinancial prior = withCash.stream()
+                .filter(p -> samePeriodLastYear.equals(p.getReportPeriod()))
+                .findFirst()
+                .orElse(null);
+        if (prior != null && netCash(prior).signum() >= 0) {
+            outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.C2_NET_CASH,
+                    "最近一期 " + latest.getReportPeriod() + " 净现金 " + yi(latestNet)
+                            + " < 0，去年同期 " + prior.getReportPeriod() + " 净现金 "
+                            + yi(netCash(prior)) + " ≥ 0（由正转负，按新恶化处理）"));
+            return;
+        }
+
+        // 同期也为负或缺失：用最近 4 期平均净现金判断是季节性还是结构性。
+        if (withCash.size() >= 4) {
+            BigDecimal sum = withCash.stream().limit(4)
+                    .map(AstockRuleEngine::netCash)
+                    .reduce(BigDecimal.ZERO, BigDecimal::add);
+            BigDecimal avg4 = sum.divide(BigDecimal.valueOf(4), 2, RoundingMode.HALF_UP);
+            if (avg4.signum() >= 0) {
+                outcomes.add(AstockRuleOutcome.pass(AstockRuleCode.C2_NET_CASH,
+                        "最近一期 " + latest.getReportPeriod() + " 净现金 " + yi(latestNet)
+                                + " < 0，但最近 4 期平均净现金 " + yi(avg4)
+                                + " ≥ 0（按季节性/铺货处理，不误杀）"));
+            } else {
+                outcomes.add(AstockRuleOutcome.fail(AstockRuleCode.C2_NET_CASH,
+                        "最近一期 " + latest.getReportPeriod() + " 净现金 " + yi(latestNet)
+                                + " < 0，且最近 4 期平均净现金 " + yi(avg4)
+                                + " < 0（按结构性净负债处理）"));
+            }
+            return;
+        }
+
+        // 季报期数不足 4 期：退回最近年报。
+        AstockFinancial annual = usable.stream()
+                .filter(AstockFinancial::isAnnual)
+                .filter(AstockRuleEngine::hasNetCashData)
+                .findFirst()
+                .orElse(null);
+        if (annual == null) {
+            outcomes.add(AstockRuleOutcome.unchecked(AstockRuleCode.C2_NET_CASH,
+                    "最新一期净现金为负且历史期数不足，无法判断"));
+            return;
+        }
+        BigDecimal annualNet = netCash(annual);
+        outcomes.add(annualNet.signum() >= 0
                 ? AstockRuleOutcome.pass(AstockRuleCode.C2_NET_CASH,
-                        "货币资金 " + yi(annual.getCash()) + " ≥ 有息负债 " + yi(annual.getInterestBearingDebt()))
+                        "最近一期 " + latest.getReportPeriod() + " 净现金 " + yi(latestNet)
+                                + " < 0，但历史期数不足 4 期，最近年报 " + annual.getReportPeriod()
+                                + " 净现金 " + yi(annualNet) + " ≥ 0")
                 : AstockRuleOutcome.fail(AstockRuleCode.C2_NET_CASH,
-                        "货币资金 " + yi(annual.getCash()) + " < 有息负债 " + yi(annual.getInterestBearingDebt())));
+                        "最近一期 " + latest.getReportPeriod() + " 净现金 " + yi(latestNet)
+                                + " < 0，历史期数不足 4 期，最近年报 " + annual.getReportPeriod()
+                                + " 净现金 " + yi(annualNet) + " < 0"));
+    }
+
+    /** 该报告期是否同时有货币资金与有息负债（C2 用）。 */
+    private static boolean hasNetCashData(AstockFinancial period) {
+        return period != null && period.getCash() != null && period.getInterestBearingDebt() != null;
+    }
+
+    /** 净现金（元）= 货币资金 − 有息负债。 */
+    private static BigDecimal netCash(AstockFinancial period) {
+        return period.getCash().subtract(period.getInterestBearingDebt());
     }
 
     /** 金融行业：资产负债率没有参考意义（银行/保险天生 90%+，靠牌照和杠杆经营）。 */

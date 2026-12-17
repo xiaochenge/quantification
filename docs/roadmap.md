@@ -143,7 +143,7 @@ funding-yield:
 | --- | --- |
 | 7 张表 | `V10`~`V14`（`V10` 五张 + `V12` 行业 + `V13` 持仓 + `V14` 暂停到期日；见 `database-tables.md` 第 9 节） |
 | 采集 | `astock/client/AstockEastMoneyClient`（行情/分红/指标/资产负债/现金流/交易日；入口降级 + gzip + 重定向） |
-| 规则 A~E | `astock/rule/AstockRuleEngine`（以凌霄标定，67 个 A股单测覆盖；全套 123 个） |
+| 规则 A~E | `astock/rule/AstockRuleEngine`（以凌霄标定，80 个 A股单测覆盖；全套 136 个） |
 | 状态机 + 三类出池原因 | `astock/service/AstockPoolService` |
 | 12:00 推送（幂等） | `astock/job/AstockDailyJob` + `AstockPushService`（专用单线程，不占调度池） |
 | 后台「已接收」+ 可视化 | 后台拆成 **资金费率套利 / A股投资池 / 系统** 三组菜单；A股含 投资池与确认（待处理 / 当前在池 / 持仓 / 全部事件，单条/批量）、全市场扫描（行情层全量 + 股息率排行）、推送记录 |

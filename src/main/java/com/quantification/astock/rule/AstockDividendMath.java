@@ -395,12 +395,13 @@ public final class AstockDividendMath {
      * @param years             回看年数
      * @param dps               逐年 DPS（升序年份）
      * @param worstDropPct      DPS 同比最低值（%，100 = 持平，80 = 跌了 20%）
-     * @param spanPct           窗口内 (max−min)/max（%）
+     * @param maxDrawdownPct    窗口内最大回撤（%）：从任一前期高点到之后最低点的最大跌幅。
+     *                          连续下跌会被累积捕捉，稳定增长的回撤为 0
      * @param maxJumpPct        DPS 同比最高值（%），&gt;200 视为"突击分红"
      * @param jumpSuspicious    是否有单年暴涨（只提示不拦截）
      */
     public record Stability(int years, List<Integer> yearList, List<BigDecimal> dps,
-                            BigDecimal worstDropPct, BigDecimal spanPct,
+                            BigDecimal worstDropPct, BigDecimal maxDrawdownPct,
                             BigDecimal maxJumpPct, boolean jumpSuspicious) {
     }
 
@@ -443,12 +444,24 @@ public final class AstockDividendMath {
                 maxJump = pct;
             }
         }
-        BigDecimal max = dpsList.stream().max(BigDecimal::compareTo).orElseThrow();
-        BigDecimal min = dpsList.stream().min(BigDecimal::compareTo).orElseThrow();
-        BigDecimal span = max.subtract(min).multiply(BigDecimal.valueOf(100))
-                .divide(max, 2, RoundingMode.HALF_UP);
+        // 最大回撤：从任一前期高点到之后最低点的最大跌幅。
+        // 不直接用 (max-min)/max：那个口径把"逐年稳定增长"也算成不稳定，
+        // 2026-12-17 起改成最大回撤（连续增长回撤为 0；连续下跌会累积体现）。
+        BigDecimal peak = dpsList.get(0);
+        BigDecimal maxDrawdown = BigDecimal.ZERO;
+        for (BigDecimal dps : dpsList) {
+            if (dps.compareTo(peak) > 0) {
+                peak = dps;
+            }
+            BigDecimal drawdown = peak.subtract(dps).multiply(BigDecimal.valueOf(100))
+                    .divide(peak, 2, RoundingMode.HALF_UP);
+            if (drawdown.compareTo(maxDrawdown) > 0) {
+                maxDrawdown = drawdown;
+            }
+        }
         return Optional.of(new Stability(years, List.copyOf(yearList), List.copyOf(dpsList),
-                worstDrop, span, maxJump, maxJump != null && maxJump.compareTo(BigDecimal.valueOf(200)) > 0));
+                worstDrop, maxDrawdown, maxJump,
+                maxJump != null && maxJump.compareTo(BigDecimal.valueOf(200)) > 0));
     }
 
     /** 同一会计年度同一月份有多条方案时，取"公告更晚"的那条（修正方案覆盖原方案）。 */

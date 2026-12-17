@@ -59,7 +59,7 @@ class AstockPropertiesBindingTest {
         assertThat(rules.dividendStreakYears()).isEqualTo(5);
         assertThat(rules.dpsLookbackYears()).isEqualTo(5);
         assertThat(rules.dpsDropMinPct()).isEqualTo(80.0);
-        assertThat(rules.dpsSpanMaxPct()).isEqualTo(40.0);
+        assertThat(rules.dpsDrawdownMaxPct()).isEqualTo(40.0);
         assertThat(rules.dpsJumpMaxPct()).isEqualTo(200.0);
         assertThat(rules.payoutMax()).isEqualTo(95.0);
         assertThat(rules.cashShareMin()).isEqualTo(80.0);
@@ -67,7 +67,7 @@ class AstockPropertiesBindingTest {
         assertThat(rules.payoutChangeMax()).isEqualTo(30.0);
         assertThat(rules.ocfToNp5yMin()).isEqualTo(0.9);
         assertThat(rules.deductedRatioMin()).isEqualTo(85.0);
-        assertThat(rules.receivablesGapMax()).isEqualTo(10.0);
+        assertThat(rules.receivablesGapMax()).isEqualTo(30.0);
         assertThat(rules.inventoryGapMax()).isEqualTo(10.0);
         assertThat(rules.goodwillRatioMax()).isEqualTo(10.0);
         assertThat(rules.debtToEbitdaMax()).isEqualTo(1.5);

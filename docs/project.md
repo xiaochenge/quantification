@@ -126,7 +126,7 @@ Bitget ⇄ bitget(自建客户端) ⇄ exchange(网关) → strategy / risk → 
 | JSON | Jackson 3（`tools.jackson`，注解仍是 `com.fasterxml.jackson.annotation`） |
 | 前端 | Vue 3 + Element Plus + ECharts，**CDN 引入、免构建**（无 node 依赖），静态托管 |
 | 交易所接入 | **自建轻量客户端**（不引官方 SDK：未发布到 Maven，且是 Java 8 老依赖，JDK 24 编不过） |
-| 测试 | JUnit 5，当前 **123 个单测** / 16 个测试类 |
+| 测试 | JUnit 5，当前 **136 个单测** / 17 个测试类 |
 | 主机监控 | JDK `OperatingSystemMXBean`（CPU/内存）+ `File` 容量（磁盘）+ `sysctl vm.swapusage`（macOS 交换区） |
 
 ## 8. 部署形态

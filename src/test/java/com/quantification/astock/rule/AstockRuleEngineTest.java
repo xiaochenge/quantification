@@ -118,6 +118,76 @@ class AstockRuleEngineTest {
     }
 
     @Test
+    @DisplayName("A2 最大回撤：DPS 连续增长（0.5→1.1）不再被误伤")
+    void steadyDpsGrowthPassesA2() {
+        List<AstockDividend> dividends = new ArrayList<>();
+        double[] dps = {0.50, 0.60, 0.80, 0.90, 1.10};
+        for (int i = 0; i < dps.length; i++) {
+            dividends.add(AstockTestSupport.dividend(2021 + i, dps[i], 0, 1.27));
+        }
+
+        AstockAdmission admission = engine.evaluate("600285", "羚锐制药", LocalDate.of(2026, 4, 30),
+                AstockTestSupport.lingxiaoPeriods(false), dividends, LocalDate.of(2000, 10, 18), "中药Ⅱ");
+
+        AstockRuleOutcome a2 = outcome(admission, AstockRuleCode.A2_DPS_CHANGE);
+        assertThat(a2.status()).as("连续增长没有回撤，不该被扣分").isEqualTo(AstockRuleOutcome.Status.PASS);
+        assertThat(a2.detail()).contains("最大回撤 0").contains("0.5").contains("1.1");
+    }
+
+    @Test
+    @DisplayName("A2 最大回撤：连续缓慢下降（每年 −20%）仍会被累积回撤拦住")
+    void continuousDeclineFailsA2() {
+        List<AstockDividend> dividends = new ArrayList<>();
+        double[] dps = {1.0000, 0.8000, 0.6400, 0.5120, 0.4096};
+        for (int i = 0; i < dps.length; i++) {
+            dividends.add(AstockTestSupport.dividend(2021 + i, dps[i], 0, 1.27));
+        }
+
+        AstockAdmission admission = engine.evaluate("600285", "羚锐制药", LocalDate.of(2026, 4, 30),
+                AstockTestSupport.lingxiaoPeriods(false), dividends, LocalDate.of(2000, 10, 18), "中药Ⅱ");
+
+        AstockRuleOutcome a2 = outcome(admission, AstockRuleCode.A2_DPS_CHANGE);
+        assertThat(a2.status()).isEqualTo(AstockRuleOutcome.Status.FAIL);
+        assertThat(a2.detail()).contains("最大回撤 59.04").as("1.0000 → 0.4096");
+    }
+
+    @Test
+    @DisplayName("B3 阈值放宽到 30pct：应收 25.42% − 营收 3.24% = 22.18pct 现在通过")
+    void receivablesGapUpTo30PctIsAllowed() {
+        List<AstockFinancial> periods = new ArrayList<>(AstockTestSupport.lingxiaoPeriods(true));
+        AstockFinancial latest = periods.stream()
+                .filter(p -> p.getReportPeriod().equals(LocalDate.of(2026, 9, 30)))
+                .findFirst().orElseThrow();
+        latest.setAccountsReceYoy(AstockTestSupport.pct(25.42));
+        latest.setRevenueYoy(AstockTestSupport.pct(3.24));
+
+        AstockAdmission admission = engine.evaluate("600285", "羚锐制药", LocalDate.of(2026, 11, 30),
+                periods, AstockTestSupport.lingxiaoDividends(), LocalDate.of(2000, 10, 18), "中药Ⅱ");
+
+        AstockRuleOutcome b3 = outcome(admission, AstockRuleCode.B3_RECEIVABLES_GROWTH);
+        assertThat(b3.status()).isEqualTo(AstockRuleOutcome.Status.PASS);
+        assertThat(b3.detail()).contains("22.18");
+    }
+
+    @Test
+    @DisplayName("B3 放宽不是取消：32pct 仍超过 30pct 上限")
+    void receivablesGapAbove30PctFails() {
+        List<AstockFinancial> periods = new ArrayList<>(AstockTestSupport.lingxiaoPeriods(true));
+        AstockFinancial latest = periods.stream()
+                .filter(p -> p.getReportPeriod().equals(LocalDate.of(2026, 9, 30)))
+                .findFirst().orElseThrow();
+        latest.setAccountsReceYoy(AstockTestSupport.pct(35.0));
+        latest.setRevenueYoy(AstockTestSupport.pct(3.0));
+
+        AstockAdmission admission = engine.evaluate("600285", "羚锐制药", LocalDate.of(2026, 11, 30),
+                periods, AstockTestSupport.lingxiaoDividends(), LocalDate.of(2000, 10, 18), "中药Ⅱ");
+
+        AstockRuleOutcome b3 = outcome(admission, AstockRuleCode.B3_RECEIVABLES_GROWTH);
+        assertThat(b3.status()).isEqualTo(AstockRuleOutcome.Status.FAIL);
+        assertThat(b3.detail()).contains("32").contains("30");
+    }
+
+    @Test
     @DisplayName("完全没有分红记录：A1 不通过（缺数据=不通过）")
     void missingDividendIsRejected() {
         AstockAdmission admission = engine.evaluate("002884", "凌霄泵业", LocalDate.of(2026, 4, 30),
@@ -288,7 +358,7 @@ class AstockRuleEngineTest {
     private static AstockProperties.Rules rulesWithGrossMarginLimit(double limit) {
         AstockProperties.Rules base = AstockTestSupport.rules();
         return new AstockProperties.Rules(base.dividendStreakYears(), base.dpsLookbackYears(),
-                base.dpsDropMinPct(), base.dpsSpanMaxPct(), base.dpsJumpMaxPct(),
+                base.dpsDropMinPct(), base.dpsDrawdownMaxPct(), base.dpsJumpMaxPct(),
                 base.payoutMax(), base.cashShareMin(), base.dividendToFcfMax(), base.payoutChangeMax(),
                 base.ocfToNp5yMin(), base.deductedRatioMin(), base.receivablesGapMax(), base.inventoryGapMax(),
                 base.goodwillRatioMax(), base.debtToEbitdaMax(), base.debtRatioMax(), base.listedYearsMin(),
