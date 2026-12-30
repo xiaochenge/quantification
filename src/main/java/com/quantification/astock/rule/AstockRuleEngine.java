@@ -174,18 +174,19 @@ public class AstockRuleEngine {
             }
         }
 
-        // A4 现金分红占利润分配比例（送转按 1 元面值折算）
+        // A4 现金分红占「分配方案」的比例（送转按 1 元面值折算）。
+        // 分母是 现金 + 送转折价，不是利润——分红 ÷ 利润是 A3（只卡上限）。
         if (latestAnnual == null || byYear.get(latestAnnual.getReportPeriod().getYear()) == null
                 || byYear.get(latestAnnual.getReportPeriod().getYear()).cashSharePct() == null) {
-            outcomes.add(AstockRuleOutcome.unchecked(AstockRuleCode.A4_CASH_SHARE, "最近年度利润分配数据缺失，跳过校验"));
+            outcomes.add(AstockRuleOutcome.unchecked(AstockRuleCode.A4_CASH_SHARE, "最近年度利润分配方案数据缺失，跳过校验"));
         } else {
             YearDividend lastYear = byYear.get(latestAnnual.getReportPeriod().getYear());
             BigDecimal cashShare = lastYear.cashSharePct();
             outcomes.add(cashShare.compareTo(BigDecimal.valueOf(rules.cashShareMin())) >= 0
                     ? AstockRuleOutcome.pass(AstockRuleCode.A4_CASH_SHARE,
-                            "现金分红占利润分配 " + cashShare.toPlainString() + "%")
+                            "现金分红占分配方案 " + cashShare.toPlainString() + "%")
                     : AstockRuleOutcome.fail(AstockRuleCode.A4_CASH_SHARE,
-                            "现金分红占比仅 " + cashShare.toPlainString() + "%（送转 "
+                            "现金分红占分配方案仅 " + cashShare.toPlainString() + "%（送转 "
                                     + lastYear.bonusPer10().stripTrailingZeros().toPlainString() + " 股/10股）"));
         }
 

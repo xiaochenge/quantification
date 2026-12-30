@@ -42,7 +42,7 @@ public final class AstockDividendMath {
      * @param bonusPer10      该年度每 10 股送转股数合计
      * @param eps             该年度基本每股收益（元/股），取年报方案里的值
      * @param payoutPct       分红率（%）；EPS ≤ 0 或缺失时为 null
-     * @param cashSharePct    现金分红占利润分配比例（%）
+     * @param cashSharePct    现金分红占分配方案比例（%）：现金 ÷（现金 + 送转按面值折算），不是分红率
      * @param implemented     是否有<b>已实施</b>的年报方案（LF 口径必须要求这一条）
      * @param hasAnnual       该年度是否已有年报方案（含未实施），用于"分红下调"判断
      * @param exDate          已实施年报方案的除权除息日；用来判断这笔分红是不是"太旧了"

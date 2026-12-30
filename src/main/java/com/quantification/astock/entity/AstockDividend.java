@@ -48,7 +48,7 @@ public class AstockDividend {
     /** 分红率（%）= DPS ÷ 该年度 EPS × 100。 */
     private BigDecimal payoutRatio;
 
-    /** 现金分红占利润分配比例（%）：按 1 元面值把送转折算成价值后算现金占比，100 = 纯现金。 */
+    /** 现金分红占分配方案比例（%）：现金 ÷（现金 + 送转按 1 元面值折算）；分母不是利润，100 = 纯现金。 */
     private BigDecimal cashShareRatio;
 
     /** 现金分红总额（元），算「分红 / 自由现金流」用。 */

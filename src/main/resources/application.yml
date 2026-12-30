@@ -256,7 +256,7 @@ astock:
   exit-yield: 4.7                   # 出池门槛（%）：比入池低，形成滞回，防边界天天进出
   mail-top-n: 30                    # 邮件正文最多列多少只，其余写"另有 N 只，见后台"
   repush-after-days: 7               # 点了「已接收」后再过几天重新推送一次（持仓中的不推）
-  request-interval-ms: 2000         # 东财请求间隔（毫秒，2 秒/次）；2026-12-11 从 300ms 放慢，宁慢勿被封
+  request-interval-ms: 30000         # 东财请求间隔（毫秒，30 秒/次）；2026-12-30 由 2 秒放宽：直连出口被东财限流（约 15~17 次连发后 Empty reply）；350 次/轮 × 30 秒 ≈ 3 小时
   max-retries: 3                    # 单次请求失败重试次数
   max-financial-fetch-per-run: 400  # 单轮最多补拉多少只股票的财务（冷启动保护）
   dps-max-age-months: 15            # 分红新鲜度上限（月）：超过窗口的旧分红不算当前股息率
@@ -270,7 +270,7 @@ astock:
     dps-drawdown-max-pct: 40        # A2 窗口内 DPS 最大回撤上限（%）：从任一前期高点回落超过它才失效；连续增长不再被误伤
     dps-jump-max-pct: 200           # A2 单年超过上年 200% → 标记"突击分红"（只提示，不拦截）
     payout-max: 95                  # A3 分红率上限（%）；>100% 直接排除。没有下限：分红率低但股息率高是更便宜，不该拦
-    cash-share-min: 80              # A4 现金分红占利润分配比例下限（%）
+    cash-share-min: 80              # A4 现金分红占分配方案（现金+送转折价）比例下限（%）；分母不是利润
     dividend-to-fcf-max: 1.0        # A5 分红 / 自由现金流上限（倍数）
     payout-change-max: 30           # A6 分红率 3 年变化幅度上限（百分点）
     ocf-to-np-5y-min: 0.9           # B1 近 5 年累计 OCF/净利润下限

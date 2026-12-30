@@ -54,7 +54,7 @@ public record AstockProperties(
      *                                  连续增长不惩罚（与旧的"窗口极差"区别）
      * @param dpsJumpMaxPct             A2 单年 DPS 超过上年的百分比（200）→ 标记"突击分红"，只提示不拦截
      * @param payoutMax                 A3 分红率上限（%，95），高于此不可持续；>100% 直接排除
-     * @param cashShareMin              A4 现金分红占利润分配比例下限（%，80），排除高送转充数
+     * @param cashShareMin              A4 现金分红占分配方案比例下限（%，80），排除高送转充数；分母不含利润
      * @param dividendToFcfMax          A5 分红 / 自由现金流上限（倍数，1.0）
      * @param payoutChangeMax           A6 分红率 3 年变化幅度上限（百分点，30）
      * @param ocfToNp5yMin              B1 经营现金流 / 净利润 5 年累计下限（倍数，0.9）
